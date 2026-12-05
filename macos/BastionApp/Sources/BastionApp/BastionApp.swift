@@ -1,0 +1,817 @@
+import AppKit
+import Darwin
+import SwiftUI
+
+@MainActor
+final class BastionAppDelegate: NSObject, NSApplicationDelegate {
+    weak var viewModel: BastionViewModel?
+    private var pendingURLs: [URL] = []
+    private var isTerminating: Bool = false
+    private var keyMonitor: Any?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApplication.shared.setActivationPolicy(.regular)
+        if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let iconImage = NSImage(contentsOf: iconURL)
+        {
+            NSApplication.shared.applicationIconImage = iconImage
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+
+        // Intercept Cmd+Q directly at the AppKit event level so SwiftPM menu/responder quirks
+        // or open sheets can never swallow Cmd+Q.
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "q" {
+                Task { @MainActor [weak self] in
+                    self?.performCleanQuit()
+                }
+                return nil
+            }
+            return event
+        }
+
+        // Also quit cleanly when the last primary window closes (red button or Cmd+W).
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowWillClose(_:)),
+            name: NSWindow.willCloseNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleWindowWillClose(_ note: Notification) {
+        guard let closedWindow = note.object as? NSWindow,
+              !closedWindow.isSheet,
+              !(closedWindow is NSPanel),
+              closedWindow.level == .normal
+        else {
+            return
+        }
+        let closedNumber = closedWindow.windowNumber
+        Task { @MainActor [weak self] in
+            guard let self, !self.isTerminating else { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            let remainingNormal = NSApplication.shared.windows.filter {
+                $0.windowNumber != closedNumber && $0.isVisible && !$0.isSheet && !($0 is NSPanel) && $0.level == .normal
+            }
+            if remainingNormal.isEmpty {
+                self.performCleanQuit()
+            }
+        }
+    }
+
+    func takeInitialURLsAndAttach(_ model: BastionViewModel) -> [URL] {
+        self.viewModel = model
+        let urls = pendingURLs
+        pendingURLs.removeAll()
+        return urls
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if let model = viewModel {
+            model.handleOpenURLs(urls)
+        } else {
+            pendingURLs.append(contentsOf: urls)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        performCleanQuit()
+        return .terminateLater
+    }
+
+    func performCleanQuit() {
+        guard !isTerminating else { return }
+        isTerminating = true
+
+        viewModel?.cancelAllBackgroundTasks()
+        for window in NSApplication.shared.windows {
+            window.orderOut(nil)
+        }
+
+        // Hard watchdog guarantees BastionApp can never linger in the Dock as a zombie.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3.0) {
+            Darwin.exit(0)
+        }
+
+        // Flush, wipe, and unmount all active RAM sessions + stop isolated ~/.bastion/gnupg-gui daemons.
+        DispatchQueue.global(qos: .userInitiated).async {
+            BastionBridge.shutdown()
+            Darwin.exit(0)
+        }
+    }
+}
+
+@main
+struct BastionApp: App {
+    @NSApplicationDelegateAdaptor(BastionAppDelegate.self) private var appDelegate
+    @State private var model = BastionViewModel()
+
+    var body: some Scene {
+        WindowGroup("bastion-fs") {
+            ContentView(model: model)
+                .frame(minWidth: 920, minHeight: 580)
+                .onAppear {
+                    let initialURLs = appDelegate.takeInitialURLsAndAttach(model)
+                    model.bootstrap(initialOpenURLs: initialURLs)
+                }
+        }
+        .commands {
+            CommandGroup(replacing: .appTermination) {
+                Button("Quit Bastion") {
+                    appDelegate.performCleanQuit()
+                }
+                .keyboardShortcut("q", modifiers: [.command])
+            }
+
+            CommandGroup(after: .newItem) {
+                Button("Open Folder...") {
+                    model.openFolderPanel()
+                }
+                .keyboardShortcut("o", modifiers: [.command])
+
+                Button("Go to Folder...") {
+                    model.showGoToFolderSheet = true
+                }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button("Initialize Encrypted Folder...") {
+                    model.showInitVaultSheet = true
+                }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+
+                Button("Cleanup Orphaned RAM Volumes") {
+                    model.cleanupOrphanedMounts()
+                }
+            }
+        }
+    }
+}
+
+struct ContentView: View {
+    @Bindable var model: BastionViewModel
+
+    var body: some View {
+        NavigationSplitView {
+            List {
+                Section("Favorites") {
+                    ForEach(model.favorites, id: \.url) { item in
+                        Button {
+                            model.navigate(to: item.url)
+                        } label: {
+                            Label(item.name, systemImage: item.icon)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Section("Hardware Providers") {
+                    ForEach(model.providers, id: \.provider) { item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label(item.provider, systemImage: "key.radiowaves.forward")
+                                .font(.headline)
+                            if let err = item.error {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if item.keys.isEmpty {
+                                Text("No keys discovered")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(item.keys) { key in
+                                    HStack(spacing: 6) {
+                                        Image(systemName: key.hardware_backed ? "cpu.fill" : "exclamationmark.triangle")
+                                            .foregroundStyle(key.hardware_backed ? .green : .orange)
+                                        VStack(alignment: .leading) {
+                                            Text(key.label)
+                                                .font(.caption)
+                                                .lineLimit(1)
+                                            Text(String(key.key_id.suffix(16)))
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+
+                    if let gui = model.guiGnupgStatus {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label(
+                                gui.pinentry_backend == "pinentry_mac"
+                                    ? "PIN: pinentry-mac"
+                                    : "PIN: Built-in macOS Dialog",
+                                systemImage: "lock.rectangle.on.rectangle"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            Text("Isolated from ~/.gnupg")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.top, 4)
+                    }
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 210, ideal: 240)
+        } detail: {
+            VStack(spacing: 0) {
+                if let report = model.scanReport, report.config_path != nil {
+                    VaultHeaderBanner(report: report)
+                }
+
+                if !model.activeSessions.isEmpty {
+                    ActiveSessionsBar(
+                        sessions: model.activeSessions,
+                        onClose: { model.closeSession($0) }
+                    )
+                }
+
+                if let err = model.errorMessage {
+                    HStack {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                        Text(err)
+                            .font(.callout)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Dismiss") { model.errorMessage = nil }
+                            .buttonStyle(.borderless)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.red.opacity(0.1))
+                }
+
+                fileListView
+            }
+            .navigationTitle(model.currentDirectory.lastPathComponent)
+            .navigationSubtitle(model.currentDirectory.path)
+            .toolbar {
+                ToolbarItemGroup(placement: .navigation) {
+                    Button(action: model.goBack) {
+                        Image(systemName: "chevron.left")
+                    }
+                    .disabled(!model.canGoBack)
+
+                    Button(action: model.goForward) {
+                        Image(systemName: "chevron.right")
+                    }
+                    .disabled(!model.canGoForward)
+
+                    Button(action: model.goUp) {
+                        Image(systemName: "arrow.up")
+                    }
+                }
+
+                ToolbarItemGroup(placement: .primaryAction) {
+                    TokenStatusPill(
+                        status: model.liveProviderStatus ?? model.scanReport?.provider_status,
+                        connectedCardAid: model.connectedCardAid,
+                        providers: model.providers
+                    )
+
+                    Button(action: model.openFolderPanel) {
+                        Label("Open Folder", systemImage: "folder")
+                    }
+                    .help("Open Folder (⌘O)")
+
+                    Button {
+                        model.showGoToFolderSheet = true
+                    } label: {
+                        Label("Go to Folder", systemImage: "arrow.right.doc.on.clipboard")
+                    }
+                    .help("Go to Folder (⇧⌘G)")
+
+                    if model.scanReport?.config_path == nil {
+                        Button {
+                            model.showInitVaultSheet = true
+                        } label: {
+                            Label("Protect Folder", systemImage: "lock.badge.plus")
+                        }
+                    }
+
+                    Button(action: model.refresh) {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $model.showInitVaultSheet) {
+            InitVaultSheet(model: model)
+        }
+        .sheet(isPresented: $model.showGoToFolderSheet) {
+            GoToFolderSheet(model: model)
+        }
+        .sheet(item: $model.hardwarePromptSession) { snap in
+            HardwarePromptSheet(
+                snapshot: snap,
+                onSubmitPin: { pin in
+                    model.submitSessionPin(sessionId: snap.session_id, pin: pin)
+                },
+                onCancel: {
+                    model.closeSession(snap.session_id)
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var fileListView: some View {
+        let entries = model.scanReport?.entries ?? []
+        if model.isLoadingDirectory && entries.isEmpty {
+            ProgressView("Scanning directory...")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if entries.isEmpty {
+            ContentUnavailableView(
+                "Folder is Empty",
+                systemImage: "folder",
+                description: Text("Drop files here or click Protect Folder to initialize a .bastion.toml vault.")
+            )
+        } else {
+            List(entries, selection: $model.selectedEntry) { entry in
+                FileRowView(
+                    entry: entry,
+                    activeProvider: model.scanReport?.provider_type,
+                    inVault: model.scanReport?.config_path != nil,
+                    onEncrypt: { model.encryptEntry(entry) },
+                    onOpen: { model.handleDoubleClick(entry) }
+                )
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    model.handleDoubleClick(entry)
+                }
+            }
+            .listStyle(.inset(alternatesRowBackgrounds: true))
+        }
+    }
+}
+
+struct VaultHeaderBanner: View {
+    let report: VaultScanReportDTO
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "lock.shield.fill")
+                .font(.title3)
+                .foregroundStyle(.green)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(report.vault_name ?? "Encrypted Vault")
+                    .font(.headline)
+                Text("Provider: \(report.provider_type ?? "-") • Key: \(String((report.key_id ?? "").suffix(16)))")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            HStack(spacing: 12) {
+                Label("\(report.encrypted_count) Encrypted", systemImage: "lock.fill")
+                    .foregroundStyle(.green)
+                if report.plaintext_count > 0 {
+                    Label("\(report.plaintext_count) Unprotected", systemImage: "lock.open.fill")
+                        .foregroundStyle(.orange)
+                }
+                if report.corrupted_count > 0 {
+                    Label("\(report.corrupted_count) Corrupted", systemImage: "exclamationmark.octagon.fill")
+                        .foregroundStyle(.red)
+                }
+            }
+            .font(.caption.weight(.medium))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color.green.opacity(0.08))
+    }
+}
+
+struct TokenStatusPill: View {
+    let status: ProviderStatusDTO?
+    let connectedCardAid: String?
+    let providers: [ProviderInventoryItemDTO]
+
+    private var summary: (label: String, color: Color, icon: String) {
+        if let st = status {
+            switch st.state {
+            case "ready":
+                return ("Token Connected", .green, "checkmark.shield.fill")
+            case "encryption_only":
+                return ("Token Unplugged (Encrypt-Only)", .orange, "key.slash")
+            default:
+                return ("Provider Unavailable", .red, "xmark.shield.fill")
+            }
+        }
+        if connectedCardAid != nil {
+            return ("YubiKey Connected", .green, "checkmark.shield.fill")
+        }
+        let hasHw = providers.flatMap(\.keys).contains(where: \.hardware_backed)
+        if hasHw {
+            return ("YubiKey Unplugged", .orange, "key.slash")
+        }
+        return ("No Hardware Token", .secondary, "key")
+    }
+
+    var body: some View {
+        let info = summary
+        HStack(spacing: 6) {
+            Circle()
+                .fill(info.color)
+                .frame(width: 8, height: 8)
+            Image(systemName: info.icon)
+                .font(.caption)
+            Text(info.label)
+                .font(.caption.weight(.medium))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(info.color.opacity(0.12))
+        .clipShape(Capsule())
+    }
+}
+
+struct ActiveSessionsBar: View {
+    let sessions: [SessionSnapshotDTO]
+    let onClose: (String) -> Void
+
+    var body: some View {
+        VStack(spacing: 4) {
+            ForEach(sessions) { sess in
+                HStack {
+                    Image(systemName: "memorychip")
+                        .foregroundStyle(.blue)
+                    Text(URL(fileURLWithPath: sess.encrypted_path).lastPathComponent)
+                        .font(.callout.weight(.medium))
+                    Text("• Decrypted in APFS RAM Disk (syncs: \(sess.phase.sync_count ?? 0))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Sync, Wipe & Lock") {
+                        onClose(sess.session_id)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+            }
+        }
+        .background(Color.blue.opacity(0.08))
+    }
+}
+
+struct FileRowView: View {
+    let entry: ScannedEntryDTO
+    let activeProvider: String?
+    let inVault: Bool
+    let onEncrypt: () -> Void
+    let onOpen: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: entry.is_dir ? "folder.fill" : iconForEntry)
+                .foregroundStyle(colorForEntry)
+                .frame(width: 20)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(displayName)
+                    .font(.body)
+                if entry.security.status == "encrypted", let orig = entry.security.original_filename, orig != entry.name {
+                    Text(entry.name)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer()
+
+            statusBadge
+
+            if !entry.is_dir && inVault && entry.security.status == "plaintext_unprotected" {
+                Button("Encrypt") {
+                    onEncrypt()
+                }
+                .controlSize(.small)
+            }
+
+            Text(ByteCountFormatter.string(fromByteCount: Int64(entry.size_bytes), countStyle: .file))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 72, alignment: .trailing)
+        }
+        .padding(.vertical, 3)
+        .contextMenu {
+            Button(entry.security.status == "encrypted" ? "Open Ephemerally in RAM" : "Open") {
+                onOpen()
+            }
+            if !entry.is_dir && inVault && entry.security.status == "plaintext_unprotected" {
+                Button("Encrypt & Wipe Plaintext") {
+                    onEncrypt()
+                }
+            }
+        }
+    }
+
+    private var displayName: String {
+        if entry.security.status == "encrypted", let orig = entry.security.original_filename {
+            return orig
+        }
+        return entry.name
+    }
+
+    private var iconForEntry: String {
+        switch entry.security.status {
+        case "encrypted": return "lock.doc.fill"
+        case "corrupted": return "exclamationmark.triangle.fill"
+        case "excluded": return "doc"
+        default: return inVault ? "lock.open.fill" : "doc.text"
+        }
+    }
+
+    private var colorForEntry: Color {
+        if entry.is_dir {
+            return entry.security.status == "encrypted" ? .green : .blue
+        }
+        switch entry.security.status {
+        case "encrypted": return .green
+        case "corrupted": return .red
+        case "excluded": return .secondary
+        default: return inVault ? .orange : .secondary
+        }
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        switch entry.security.status {
+        case "encrypted":
+            let label = entry.is_dir ? "Bastion Vault" : "Encrypted • \(activeProvider ?? "bastion")"
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(Color.green.opacity(0.14))
+                .foregroundStyle(.green)
+                .clipShape(Capsule())
+        case "plaintext_unprotected" where inVault && !entry.is_dir:
+            Text("Plaintext")
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(Color.orange.opacity(0.14))
+                .foregroundStyle(.orange)
+                .clipShape(Capsule())
+        case "corrupted":
+            Text("Integrity Error")
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(Color.red.opacity(0.14))
+                .foregroundStyle(.red)
+                .clipShape(Capsule())
+        default:
+            EmptyView()
+        }
+    }
+}
+
+struct HardwarePromptSheet: View {
+    let snapshot: SessionSnapshotDTO
+    let onSubmitPin: (String) -> Void
+    let onCancel: () -> Void
+    @State private var pinInput: String = ""
+
+    private var isInlinePin: Bool {
+        snapshot.phase.phase == "awaiting_inline_pin"
+    }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: iconName)
+                .font(.system(size: 44))
+                .foregroundStyle(isInlinePin ? .orange : .blue)
+                .symbolEffect(.pulse)
+
+            Text(titleText)
+                .font(.title3.weight(.semibold))
+
+            Text(subtitleText)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
+            if isInlinePin {
+                SecureField("OpenPGP User PIN", text: $pinInput)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 260)
+                    .onSubmit {
+                        submitPin()
+                    }
+
+                Text("Single attempt — PIN is zeroed immediately in memory after submission.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 12) {
+                    Button("Cancel") {
+                        pinInput = ""
+                        onCancel()
+                    }
+                    .keyboardShortcut(.cancelAction)
+
+                    Button("Unlock") {
+                        submitPin()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(pinInput.isEmpty)
+                }
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+
+                Button("Cancel") {
+                    onCancel()
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(28)
+        .frame(width: 440)
+    }
+
+    private func submitPin() {
+        guard !pinInput.isEmpty else { return }
+        let value = pinInput
+        pinInput = ""
+        onSubmitPin(value)
+    }
+
+    private var iconName: String {
+        switch snapshot.phase.phase {
+        case "awaiting_touch": return "hand.tap.fill"
+        case "awaiting_pin", "awaiting_inline_pin": return "key.fill"
+        case "awaiting_token": return "usb.c"
+        default: return "memorychip"
+        }
+    }
+
+    private var titleText: String {
+        switch snapshot.phase.phase {
+        case "awaiting_touch": return "Touch Your YubiKey Now"
+        case "awaiting_pin", "awaiting_inline_pin": return "Enter YubiKey OpenPGP PIN"
+        case "awaiting_token": return "Insert Your Hardware Token"
+        default: return "Mounting Ephemeral APFS RAM Volume..."
+        }
+    }
+
+    private var subtitleText: String {
+        switch snapshot.phase.phase {
+        case "awaiting_touch":
+            return "Physical presence confirmation required to unwrap the file key inside your YubiKey. Plaintext will only exist in volatile RAM."
+        case "awaiting_inline_pin":
+            return snapshot.phase.prompt ?? "Enter your OpenPGP User PIN to authorize hardware decryption."
+        case "awaiting_pin":
+            return "Complete the gpg-agent PIN prompt to authorize hardware decryption."
+        case "awaiting_token":
+            return "Connect your YubiKey OpenPGP Card to decrypt \(URL(fileURLWithPath: snapshot.encrypted_path).lastPathComponent)."
+        default:
+            return "Preparing isolated volatile memory storage (no internal SSD writes)."
+        }
+    }
+}
+
+struct InitVaultSheet: View {
+    @Bindable var model: BastionViewModel
+    @State private var vaultName: String = ""
+    @State private var selectedKeyId: String = ""
+    @State private var recoveryKeyId: String = ""
+    @State private var confirmationText: String = ""
+    @State private var requireHardware: Bool = true
+
+    private var availableKeys: [KeyDescriptorDTO] {
+        model.providers.flatMap(\.keys)
+    }
+
+    private var requiredPhrase: String {
+        model.recoveryGuide?.confirmation_phrase ?? "BACKUP VERIFIED"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Initialize Encrypted Folder (.bastion.toml)")
+                .font(.title3.weight(.semibold))
+            Text("Target folder: \(model.currentDirectory.path)")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+
+            Form {
+                TextField("Vault Name", text: $vaultName, prompt: Text(model.currentDirectory.lastPathComponent))
+                if !availableKeys.isEmpty {
+                    Picker("Primary Key", selection: $selectedKeyId) {
+                        ForEach(availableKeys) { k in
+                            Text("\(k.label) (\(String(k.key_id.suffix(16))))").tag(k.key_id)
+                        }
+                    }
+                } else {
+                    TextField("OpenPGP Key Fingerprint", text: $selectedKeyId)
+                }
+                TextField("Optional Recovery Key Fingerprint", text: $recoveryKeyId)
+                Toggle("Require Hardware Smartcard Token (YubiKey)", isOn: $requireHardware)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Disaster Recovery Warning", systemImage: "exclamationmark.shield.fill")
+                    .font(.headline)
+                    .foregroundStyle(.orange)
+                Text("Private keys cannot be extracted from a YubiKey. Before encrypting real data, ensure you have an offline backup of your master key stored in physical security (see docs/DISASTER_RECOVERY.md).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                TextField("Type '\(requiredPhrase)' to confirm offline backup", text: $confirmationText)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { model.showInitVaultSheet = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Initialize Vault") {
+                    model.initializeVault(
+                        name: vaultName,
+                        keyId: selectedKeyId,
+                        cardSerial: nil,
+                        recoveryKeyId: recoveryKeyId,
+                        requireHardware: requireHardware,
+                        acknowledged: confirmationText.trimmingCharacters(in: .whitespacesAndNewlines) == requiredPhrase
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(
+                    selectedKeyId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || confirmationText.trimmingCharacters(in: .whitespacesAndNewlines) != requiredPhrase
+                )
+            }
+        }
+        .padding(22)
+        .frame(width: 540)
+        .onAppear {
+            if selectedKeyId.isEmpty, let first = availableKeys.first {
+                selectedKeyId = first.key_id
+            }
+        }
+    }
+}
+
+struct GoToFolderSheet: View {
+    @Bindable var model: BastionViewModel
+    @State private var pathInput: String = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Go to Folder")
+                .font(.title3.weight(.semibold))
+            TextField("Folder path (e.g., /tmp/bastion-demo)", text: $pathInput)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    submit()
+                }
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    model.showGoToFolderSheet = false
+                }
+                .keyboardShortcut(.cancelAction)
+                Button("Go") {
+                    submit()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(pathInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .onAppear {
+            pathInput = model.currentDirectory.path
+        }
+    }
+
+    private func submit() {
+        if model.navigateToPathString(pathInput) {
+            model.showGoToFolderSheet = false
+        }
+    }
+}

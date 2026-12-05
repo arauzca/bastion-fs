@@ -1,0 +1,6 @@
+/target
+/macos/BastionApp/.build
+/macos/BastionApp/.swiftpm
+/macos/dist
+.DS_Store
+*.bastion.tmp.*

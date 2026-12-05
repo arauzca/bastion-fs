@@ -1,0 +1,4 @@
+module CBastionFFI {
+    header "bastion_ffi.h"
+    export *
+}

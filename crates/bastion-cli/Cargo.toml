@@ -1,0 +1,21 @@
+[package]
+name = "bastion-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line interface for bastion-fs encrypted folders on macOS"
+
+[[bin]]
+name = "bastion-fs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bastion-core = { path = "../bastion-core" }
+clap.workspace = true
+ctrlc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
