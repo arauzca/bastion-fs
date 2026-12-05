@@ -6,8 +6,14 @@ APP_PKG="$ROOT_DIR/macos/BastionApp"
 DIST_DIR="$ROOT_DIR/macos/dist"
 APP_BUNDLE="$DIST_DIR/BastionApp.app"
 
+SIGN_IDENTITY="${BASTION_CODESIGN_IDENTITY:--}"
+CARGO_ARGS=(--release -p bastion-ffi --manifest-path "$ROOT_DIR/Cargo.toml")
+if [[ "${BASTION_CARGO_OFFLINE:-0}" == "1" ]]; then
+  CARGO_ARGS+=(--offline)
+fi
+
 echo "[bastion-fs] Building release Rust FFI library..."
-cargo build --release --offline -p bastion-ffi --manifest-path "$ROOT_DIR/Cargo.toml"
+cargo build "${CARGO_ARGS[@]}"
 
 echo "[bastion-fs] Building release SwiftUI BastionApp & bastion-pinentry..."
 swift build -c release --package-path "$APP_PKG"
@@ -49,9 +55,9 @@ chmod 700 "$HOME/.bastion/bin"
 cp "$PINENTRY_PATH" "$HOME/.bastion/bin/bastion-pinentry"
 chmod 755 "$HOME/.bastion/bin/bastion-pinentry"
 
-echo "[bastion-fs] Ad-hoc signing $APP_BUNDLE and bastion-pinentry..."
-codesign --force --deep --sign - "$APP_BUNDLE"
-codesign --force --sign - "$HOME/.bastion/bin/bastion-pinentry"
+echo "[bastion-fs] Signing $APP_BUNDLE and bastion-pinentry (identity: $SIGN_IDENTITY)..."
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+codesign --force --sign "$SIGN_IDENTITY" "$HOME/.bastion/bin/bastion-pinentry"
 
 # Refresh Finder / LaunchServices icon cache so macOS picks up the updated AppIcon immediately.
 touch "$APP_BUNDLE"

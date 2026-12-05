@@ -47,6 +47,14 @@ open macos/dist/BastionApp.app
 open -a macos/dist/BastionApp.app /tmp/bastion-demo
 ```
 
+### Install Locally (`/Applications/Bastion.app` + `~/.local/bin/bastion-fs`)
+
+To build and install both the native app and CLI locally (and update them cleanly after changes):
+
+```zsh
+./scripts/install-local.sh
+```
+
 > **Independent GUI PIN Dialog:** `BastionApp.app` runs its own isolated GnuPG home (`~/.bastion/gnupg-gui`) and **never modifies `~/.gnupg`**. Terminal GnuPG (`bastion-fs`, `gpg`, `git`) keeps your existing configuration untouched, while `BastionApp.app` automatically uses `pinentry-mac` if installed or its bundled native macOS `bastion-pinentry` dialog as fallback.
 
 ---
