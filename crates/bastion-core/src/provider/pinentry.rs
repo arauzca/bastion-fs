@@ -3,11 +3,22 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BastionError, Result};
 use crate::provider::PROVIDER_YUBIKEY_OPENPGP;
+
+static GUI_TOKEN_UNLOCKED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_gui_token_unlocked() -> bool {
+    GUI_TOKEN_UNLOCKED.load(Ordering::SeqCst)
+}
+
+pub fn set_gui_token_unlocked(unlocked: bool) {
+    GUI_TOKEN_UNLOCKED.store(unlocked, Ordering::SeqCst);
+}
 
 const PINENTRY_MAC_CANDIDATES: &[&str] = &[
     "/opt/homebrew/bin/pinentry-mac",
@@ -211,9 +222,9 @@ fn set_dir_mode_0700(path: &Path) -> Result<()> {
 /// Guarantees:
 /// - **Never modifies `~/.gnupg`** (Terminal GnuPG stays 100% untouched).
 /// - Uses `pinentry-mac` automatically if installed; otherwise falls back to bundled `bastion-pinentry`.
-/// - Configures `pcsc-shared` + `card-timeout 0` in `scdaemon.conf` so `BastionApp` can
-///   keep the YubiKey hardware PIN session open while files are active and explicitly
-///   lock it (`SCD DISCONNECT`) after the configured idle timeout.
+/// - Configures `card-timeout 0` (without `pcsc-shared`) in `scdaemon.conf` so GnuPG 2.5
+///   preserves YubiKey `CHV2` verification and ephemeral-key `PINCACHE` while unlocked,
+///   while `BastionApp` explicitly disconnects/releases the reader when locked or idle.
 /// - Syncs public keys and `shadowed-private-key` smartcard stubs read-only from `~/.gnupg`
 ///   (never copies on-disk software private keys).
 pub fn prepare_isolated_gui_gnupg_home(
@@ -234,18 +245,18 @@ pub fn prepare_isolated_gui_gnupg_home(
     let agent_conf = format!(
         "# Managed automatically by BastionApp (isolated from ~/.gnupg)\n\
          pinentry-program {}\n\
-         default-cache-ttl 600\n\
-         max-cache-ttl 7200\n",
+         default-cache-ttl 28800\n\
+         max-cache-ttl 28800\n",
         pinentry_program.display()
     );
     let agent_changed = write_config_if_changed(&gui_home.join("gpg-agent.conf"), &agent_conf)?;
 
-    let scd_conf = "# Managed automatically by BastionApp for shared YubiKey access\n\
-                    pcsc-shared\n\
+    let scd_conf = "# Managed automatically by BastionApp (exclusive PC/SC while unlocked; released on lock)\n\
                     card-timeout 0\n";
     let scd_changed = write_config_if_changed(&gui_home.join("scdaemon.conf"), scd_conf)?;
 
     if agent_changed || scd_changed {
+        set_gui_token_unlocked(false);
         if let Ok(gpgconf) =
             crate::provider::yubikey_gpg::YubiKeyOpenPgpProvider::resolve_binary_pub("gpgconf")
         {
@@ -290,6 +301,7 @@ pub fn prepare_isolated_gui_gnupg_home(
 /// flushing `gpg-agent` caches (`RELOADAGENT`), and stopping the isolated `scdaemon`.
 /// Never touches Terminal `~/.gnupg`.
 pub fn lock_isolated_gui_token_session() -> Result<()> {
+    set_gui_token_unlocked(false);
     let gui_home = default_gui_gnupg_home()?;
     if !gui_home.is_dir() {
         return Ok(());
@@ -328,6 +340,7 @@ pub fn lock_isolated_gui_token_session() -> Result<()> {
 /// Stop background `gpg-agent` / `scdaemon` processes owned by `BastionApp.app`'s isolated
 /// `~/.bastion/gnupg-gui` home when the GUI exits. Never touches Terminal `~/.gnupg`.
 pub fn shutdown_isolated_gui_gnupg_daemons() {
+    set_gui_token_unlocked(false);
     let Ok(gui_home) = default_gui_gnupg_home() else {
         return;
     };
@@ -484,7 +497,7 @@ pinentry-program /opt/homebrew/bin/pinentry-mac
         assert!(gui_agent_conf.contains(&status.pinentry_program.display().to_string()));
 
         let gui_scd_conf = fs::read_to_string(gui_gnupg.join("scdaemon.conf")).unwrap();
-        assert!(gui_scd_conf.contains("pcsc-shared"));
+        assert!(!gui_scd_conf.contains("pcsc-shared"));
         assert!(gui_scd_conf.contains("card-timeout 0"));
 
         // 3. Only the smartcard shadow stub was copied; software private key was NEVER copied.

@@ -17,7 +17,8 @@ use crate::config::ProviderConfig;
 use crate::crypto::DataEncryptionKey;
 use crate::error::{BastionError, Result};
 use crate::provider::pinentry::{
-    inspect_pinentry_health, prepare_isolated_gui_gnupg_home, PinentryReadiness,
+    inspect_pinentry_health, is_gui_token_unlocked, prepare_isolated_gui_gnupg_home,
+    set_gui_token_unlocked, PinentryReadiness,
 };
 use crate::provider::{
     decode_dek_envelope, encode_dek_envelope, InteractionEvent, InteractionObserver, KeyDescriptor,
@@ -217,16 +218,19 @@ impl YubiKeyOpenPgpProvider {
             None
         };
 
-        if let Some(aid) = query_serial() {
-            return Some(aid);
-        }
+        let mut aid = query_serial();
         // Only if GUI scdaemon could not read the card (e.g. Terminal ~/.gnupg holds an
         // exclusive lock), politely release Terminal's idle handle and retry once.
-        if self.isolated_gui_mode {
+        if aid.is_none() && self.isolated_gui_mode {
             Self::release_card_handle(None);
-            return query_serial();
+            aid = query_serial();
         }
-        None
+        // While BastionApp is in the locked state, immediately release our PC/SC reader handle
+        // after presence checks so Terminal gpg / ykman can freely access the YubiKey.
+        if self.isolated_gui_mode && !is_gui_token_unlocked() {
+            Self::release_card_handle(self.gnupg_home.as_deref());
+        }
+        aid
     }
 
     /// Export the ASCII-armored OpenPGP public key for pinning in `.bastion.toml`.
@@ -638,7 +642,7 @@ impl KeyProvider for YubiKeyOpenPgpProvider {
         aad_context: &[u8],
         observer: &dyn InteractionObserver,
     ) -> Result<DataEncryptionKey> {
-        if self.isolated_gui_mode {
+        if self.isolated_gui_mode && !is_gui_token_unlocked() {
             // Release any idle PC/SC reader lock held by Terminal ~/.gnupg before GUI scdaemon accesses the YubiKey.
             Self::release_card_handle(None);
         }
@@ -930,7 +934,7 @@ impl KeyProvider for YubiKeyOpenPgpProvider {
         let _ = writer_handle.join();
         let exit_status = child.wait()?;
         if !exit_status.success() {
-            if self.isolated_gui_mode {
+            if self.isolated_gui_mode && !is_gui_token_unlocked() {
                 Self::release_card_handle(self.gnupg_home.as_deref());
             }
             if cancelled.load(Ordering::SeqCst) {
@@ -952,6 +956,9 @@ impl KeyProvider for YubiKeyOpenPgpProvider {
             });
         }
 
+        if self.isolated_gui_mode {
+            set_gui_token_unlocked(true);
+        }
         observer.on_event(InteractionEvent::Completed);
         decode_dek_envelope(&decrypted, aad_context)
     }
