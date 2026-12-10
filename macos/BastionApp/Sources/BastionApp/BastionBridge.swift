@@ -269,6 +269,11 @@ enum BastionBridge {
         return try decodeResponse(ptr, as: TokenPresenceSnapshotDTO.self)
     }
 
+    static func lockTokenSession() throws {
+        struct Ack: Codable, Sendable { let locked: Bool }
+        _ = try decodeResponse(bastion_ffi_lock_token_session(), as: Ack.self)
+    }
+
     static func cleanupOrphans(force: Bool = false) throws -> [CleanupReportDTO] {
         try decodeResponse(bastion_ffi_cleanup_orphans(force), as: [CleanupReportDTO].self)
     }

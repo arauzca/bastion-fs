@@ -21,6 +21,7 @@ char *bastion_ffi_cleanup_orphans(bool force);
 char *bastion_ffi_disaster_recovery_guide(void);
 char *bastion_ffi_pinentry_status(void);
 char *bastion_ffi_check_token_presence(const char *current_dir);
+char *bastion_ffi_lock_token_session(void);
 char *bastion_ffi_shutdown(void);
 
 #ifdef __cplusplus

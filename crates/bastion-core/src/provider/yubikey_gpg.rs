@@ -187,36 +187,44 @@ impl YubiKeyOpenPgpProvider {
         }
     }
 
-    /// Query `gpg-connect-agent "SCD SERIALNO" /bye` without prompting for PIN or touch.
+    /// Query `gpg-connect-agent "SCD SERIALNO" /bye` without prompting for PIN or touch
+    /// and without resetting an active unlocked GUI smartcard session.
     pub fn connected_card_aid(&self) -> Option<String> {
-        if self.isolated_gui_mode {
-            Self::release_card_handle(None);
-        }
-        let agent_bin = Self::resolve_binary("gpg-connect-agent").ok()?;
-        let mut cmd = Command::new(agent_bin);
-        if let Some(home) = self.gnupg_home.as_deref() {
-            cmd.arg("--homedir").arg(home);
-            cmd.env("GNUPGHOME", home);
-        }
-        let output = cmd
-            .args(["SCD SERIALNO", "/bye"])
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        if self.isolated_gui_mode {
-            Self::release_card_handle(self.gnupg_home.as_deref());
-        }
-        if !output.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            if let Some(rest) = line.strip_prefix("S SERIALNO ") {
-                let aid = rest.split_whitespace().next()?.trim();
-                if !aid.is_empty() && !aid.eq_ignore_ascii_case("none") {
-                    return Some(aid.to_string());
+        let query_serial = || -> Option<String> {
+            let agent_bin = Self::resolve_binary("gpg-connect-agent").ok()?;
+            let mut cmd = Command::new(agent_bin);
+            if let Some(home) = self.gnupg_home.as_deref() {
+                cmd.arg("--homedir").arg(home);
+                cmd.env("GNUPGHOME", home);
+            }
+            let output = cmd
+                .args(["SCD SERIALNO", "/bye"])
+                .stdin(Stdio::null())
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                if let Some(rest) = line.strip_prefix("S SERIALNO ") {
+                    let aid = rest.split_whitespace().next()?.trim();
+                    if !aid.is_empty() && !aid.eq_ignore_ascii_case("none") {
+                        return Some(aid.to_string());
+                    }
                 }
             }
+            None
+        };
+
+        if let Some(aid) = query_serial() {
+            return Some(aid);
+        }
+        // Only if GUI scdaemon could not read the card (e.g. Terminal ~/.gnupg holds an
+        // exclusive lock), politely release Terminal's idle handle and retry once.
+        if self.isolated_gui_mode {
+            Self::release_card_handle(None);
+            return query_serial();
         }
         None
     }
@@ -921,11 +929,10 @@ impl KeyProvider for YubiKeyOpenPgpProvider {
 
         let _ = writer_handle.join();
         let exit_status = child.wait()?;
-        if self.isolated_gui_mode {
-            // Immediately release PC/SC reader handle back to Terminal GnuPG after unwrapping the 32-byte DEK.
-            Self::release_card_handle(self.gnupg_home.as_deref());
-        }
         if !exit_status.success() {
+            if self.isolated_gui_mode {
+                Self::release_card_handle(self.gnupg_home.as_deref());
+            }
             if cancelled.load(Ordering::SeqCst) {
                 return Err(BastionError::Provider {
                     provider: PROVIDER_YUBIKEY_OPENPGP.into(),

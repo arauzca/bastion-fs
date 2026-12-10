@@ -14,7 +14,8 @@ use bastion_core::config::{BackupRecipientConfig, FilenameMode};
 use bastion_core::ephemeral::watcher::{OpenLauncher, SessionEvent};
 use bastion_core::ephemeral::ApfsRamDiskWorkspace;
 use bastion_core::provider::pinentry::{
-    prepare_isolated_gui_gnupg_home, shutdown_isolated_gui_gnupg_daemons,
+    lock_isolated_gui_token_session, prepare_isolated_gui_gnupg_home,
+    shutdown_isolated_gui_gnupg_daemons,
 };
 use bastion_core::provider::yubikey_gpg::YubiKeyOpenPgpProvider;
 use bastion_core::provider::{
@@ -628,6 +629,16 @@ pub unsafe extern "C" fn bastion_ffi_check_token_presence(
             vault_provider_status,
         })
     })();
+    to_c_json(res)
+}
+
+/// Explicitly lock `BastionApp.app`'s isolated hardware token session (`SCD DISCONNECT`,
+/// `RELOADAGENT`, and `--kill scdaemon` in `~/.bastion/gnupg-gui`) without touching `~/.gnupg`.
+#[no_mangle]
+pub extern "C" fn bastion_ffi_lock_token_session() -> *mut c_char {
+    let res = lock_isolated_gui_token_session()
+        .map(|()| serde_json::json!({ "locked": true }))
+        .map_err(|e| e.to_string());
     to_c_json(res)
 }
 

@@ -41,6 +41,33 @@ final class BastionAppDelegate: NSObject, NSApplicationDelegate {
             name: NSWindow.willCloseNotification,
             object: nil
         )
+
+        // Immediately lock the YubiKey hardware session on Mac sleep or screen lock.
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleSystemSleepOrLock(_:)),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleSystemSleepOrLock(_:)),
+            name: NSWorkspace.screensDidSleepNotification,
+            object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleSystemSleepOrLock(_:)),
+            name: Notification.Name("com.apple.screenIsLocked"),
+            object: nil
+        )
+    }
+
+    @objc private func handleSystemSleepOrLock(_ note: Notification) {
+        Task { @MainActor [weak self] in
+            self?.viewModel?.lockTokenNow()
+        }
     }
 
     @objc private func handleWindowWillClose(_ note: Notification) {
@@ -149,6 +176,12 @@ struct BastionApp: App {
                     model.showInitVaultSheet = true
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
+
+                Button("Lock YubiKey Session Now") {
+                    model.lockTokenNow()
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+                .disabled(model.hardwarePromptSession != nil)
 
                 Button("Cleanup Orphaned RAM Volumes") {
                     model.cleanupOrphanedMounts()
@@ -283,6 +316,8 @@ struct ContentView: View {
                         connectedCardAid: model.connectedCardAid,
                         providers: model.providers
                     )
+
+                    TokenLockControlView(model: model)
 
                     Button(action: model.openFolderPanel) {
                         Label("Open Folder", systemImage: "folder")
@@ -443,6 +478,75 @@ struct TokenStatusPill: View {
     }
 }
 
+struct TokenLockControlView: View {
+    @Bindable var model: BastionViewModel
+
+    private var formattedCountdown: String {
+        guard let rem = model.autoLockRemainingSeconds else {
+            return "\(model.autoLockMinutes)m"
+        }
+        let mins = rem / 60
+        let secs = rem % 60
+        return String(format: "%d:%02d", mins, secs)
+    }
+
+    private var menuLabel: String {
+        if model.isTokenUnlocked {
+            if !model.activeSessions.isEmpty {
+                return "Unlocked • File Open"
+            }
+            return "Unlocked • \(formattedCountdown)"
+        }
+        return "Auto-Lock: \(model.autoLockMinutes)m"
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Menu {
+                Button {
+                    model.lockTokenNow()
+                } label: {
+                    Label("Lock YubiKey Now", systemImage: "lock.fill")
+                }
+                .disabled(model.hardwarePromptSession != nil)
+
+                Divider()
+
+                Picker(
+                    "Auto-Lock After Last File Closes",
+                    selection: Binding(
+                        get: { model.autoLockMinutes },
+                        set: { model.setAutoLockMinutes($0) }
+                    )
+                ) {
+                    Text("1 Minute").tag(1)
+                    Text("5 Minutes (Default)").tag(5)
+                    Text("15 Minutes").tag(15)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: model.isTokenUnlocked ? "lock.open.fill" : "timer")
+                        .font(.caption)
+                    Text(menuLabel)
+                        .font(.caption.monospacedDigit().weight(.medium))
+                }
+                .foregroundStyle(model.isTokenUnlocked ? .green : .secondary)
+            }
+            .help("Configure YubiKey idle auto-lock timeout or lock the hardware session")
+
+            if model.isTokenUnlocked {
+                Button {
+                    model.lockTokenNow()
+                } label: {
+                    Label("Lock Now", systemImage: "lock.fill")
+                }
+                .disabled(model.hardwarePromptSession != nil)
+                .help("Lock YubiKey Session Immediately (⇧⌘L)")
+            }
+        }
+    }
+}
+
 struct ActiveSessionsBar: View {
     let sessions: [SessionSnapshotDTO]
     let onClose: (String) -> Void
@@ -459,7 +563,7 @@ struct ActiveSessionsBar: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Sync, Wipe & Lock") {
+                    Button("Sync & Close") {
                         onClose(sess.session_id)
                     }
                     .buttonStyle(.borderedProminent)

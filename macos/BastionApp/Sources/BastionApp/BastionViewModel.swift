@@ -17,8 +17,17 @@ final class BastionViewModel {
     var recoveryGuide: RecoveryGuideDTO?
     var hardwarePromptSession: SessionSnapshotDTO?
     var guiGnupgStatus: GuiGnupgStatusDTO?
+    static let allowedAutoLockMinutes = [1, 5, 15]
+    private static let autoLockDefaultsKey = "bastion.tokenAutoLockMinutes"
+
     var connectedCardAid: String?
     var liveProviderStatus: ProviderStatusDTO?
+    var isTokenUnlocked: Bool = false
+    var autoLockRemainingSeconds: Int? = nil
+    var autoLockMinutes: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "bastion.tokenAutoLockMinutes")
+        return [1, 5, 15].contains(saved) ? saved : 5
+    }()
 
     private var backStack: [URL] = []
     private var forwardStack: [URL] = []
@@ -28,6 +37,7 @@ final class BastionViewModel {
     private var directoryLoadTask: Task<Void, Never>?
     private var tokenMonitor: HardwareTokenMonitor?
     private var tokenSettleTask: Task<Void, Never>?
+    private var autoLockCountdownTask: Task<Void, Never>?
 
     var canGoBack: Bool { !backStack.isEmpty }
     var canGoForward: Bool { !forwardStack.isEmpty }
@@ -262,6 +272,10 @@ final class BastionViewModel {
                 self.connectedCardAid = snap.connected_card_aid
                 self.liveProviderStatus = snap.vault_provider_status
 
+                if !nowConnected && self.isTokenUnlocked {
+                    self.lockTokenNow()
+                }
+
                 let hasHardwareStubs = self.providers.flatMap(\.keys).contains(where: \.hardware_backed)
                 if !wasConnected && nowConnected && !hasHardwareStubs {
                     self.refreshProviders()
@@ -340,7 +354,68 @@ final class BastionViewModel {
         }
     }
 
+    func setAutoLockMinutes(_ minutes: Int) {
+        let valid = Self.allowedAutoLockMinutes.contains(minutes) ? minutes : 5
+        UserDefaults.standard.set(valid, forKey: Self.autoLockDefaultsKey)
+        autoLockMinutes = valid
+        syncAutoLockTimerState(resetCountdownIfIdle: true)
+    }
+
+    func lockTokenNow() {
+        guard hardwarePromptSession == nil else { return }
+        autoLockCountdownTask?.cancel()
+        autoLockCountdownTask = nil
+        isTokenUnlocked = false
+        autoLockRemainingSeconds = nil
+        Task.detached {
+            try? BastionBridge.lockTokenSession()
+        }
+    }
+
+    private func syncAutoLockTimerState(resetCountdownIfIdle: Bool = false) {
+        guard isTokenUnlocked else {
+            autoLockCountdownTask?.cancel()
+            autoLockCountdownTask = nil
+            autoLockRemainingSeconds = nil
+            return
+        }
+
+        // Pause the idle auto-lock countdown while at least one encrypted file is open in RAM.
+        if !activeSessions.isEmpty {
+            autoLockCountdownTask?.cancel()
+            autoLockCountdownTask = nil
+            autoLockRemainingSeconds = nil
+            return
+        }
+
+        if autoLockCountdownTask == nil || resetCountdownIfIdle {
+            autoLockCountdownTask?.cancel()
+            let totalSeconds = autoLockMinutes * 60
+            autoLockRemainingSeconds = totalSeconds
+            autoLockCountdownTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard let self,
+                          !Task.isCancelled,
+                          self.isTokenUnlocked,
+                          self.activeSessions.isEmpty
+                    else {
+                        return
+                    }
+                    let next = (self.autoLockRemainingSeconds ?? totalSeconds) - 1
+                    if next <= 0 {
+                        self.lockTokenNow()
+                        return
+                    }
+                    self.autoLockRemainingSeconds = next
+                }
+            }
+        }
+    }
+
     func cancelAllBackgroundTasks() {
+        autoLockCountdownTask?.cancel()
+        autoLockCountdownTask = nil
         tokenMonitor?.stop()
         tokenMonitor = nil
         tokenSettleTask?.cancel()
@@ -465,6 +540,14 @@ final class BastionViewModel {
             hardwarePromptSession = nil
         }
 
+        if phase == "active" {
+            let usesHardware = connectedCardAid != nil
+                || (scanReport?.provider_type ?? "yubikey-openpgp") == "yubikey-openpgp"
+            if usesHardware {
+                isTokenUnlocked = true
+            }
+        }
+
         if phase == "completed" || phase == "failed" {
             activeSessions.removeAll { $0.session_id == snap.session_id }
         } else if let idx = activeSessions.firstIndex(where: { $0.session_id == snap.session_id }) {
@@ -472,5 +555,7 @@ final class BastionViewModel {
         } else {
             activeSessions.append(snap)
         }
+
+        syncAutoLockTimerState()
     }
 }
