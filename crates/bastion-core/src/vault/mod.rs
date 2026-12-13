@@ -22,11 +22,11 @@ use crate::ephemeral::WorkspaceMount;
 use crate::error::{BastionError, Result};
 use crate::format::{
     decrypt_container_payload, dek_aad_context, inspect_file_header, is_bastion_file, read_header,
-    write_encrypted_container, HeaderV1, CIPHER_ID,
+    reencrypt_container_streaming, write_encrypted_container, HeaderV1, CIPHER_ID,
 };
 use crate::provider::yubikey_gpg::YubiKeyOpenPgpProvider;
 use crate::provider::{
-    InteractionObserver, ProviderRegistry, ProviderStatus, RecipientStanza,
+    InteractionObserver, NoopObserver, ProviderRegistry, ProviderStatus, RecipientStanza,
     PROVIDER_YUBIKEY_OPENPGP,
 };
 use crate::recovery::ensure_recovery_acknowledged;
@@ -82,6 +82,7 @@ pub struct VaultScanReport {
     pub vault_name: Option<String>,
     pub provider_type: Option<String>,
     pub key_id: Option<String>,
+    pub backup_key_id: Option<String>,
     pub provider_status: Option<ProviderStatus>,
     pub entries: Vec<ScannedEntry>,
     pub encrypted_count: usize,
@@ -103,6 +104,29 @@ pub struct EncryptBatchReport {
     pub vault_root: PathBuf,
     pub encrypted: Vec<EncryptedFileResult>,
     pub skipped: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RekeyVaultRequest {
+    pub vault_path: PathBuf,
+    pub new_primary_key_id: Option<String>,
+    pub new_primary_card_serial: Option<Option<String>>,
+    /// `None` keeps the existing backup recipient unchanged.
+    /// `Some(None)` removes the backup recipient.
+    /// `Some(Some(cfg))` sets or replaces the backup recipient.
+    pub backup_recipient: Option<Option<BackupRecipientConfig>>,
+    pub reencrypt_existing_files: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RekeyVaultReport {
+    pub vault_root: PathBuf,
+    pub config_path: PathBuf,
+    pub primary_key_id: String,
+    pub backup_key_id: Option<String>,
+    pub files_rekeyed: usize,
+    pub files_skipped: usize,
+    pub bytes_rekeyed: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -246,6 +270,13 @@ impl VaultEngine {
                 .as_ref()
                 .map(|d| d.config.provider.provider_type.clone()),
             key_id: discovered.as_ref().map(|d| d.config.provider.key_id.clone()),
+            backup_key_id: discovered.as_ref().and_then(|d| {
+                d.config
+                    .recovery
+                    .backup_recipient
+                    .as_ref()
+                    .map(|b| b.key_id.clone())
+            }),
             provider_status: None,
             entries: Vec::new(),
             encrypted_count: 0,
@@ -256,9 +287,7 @@ impl VaultEngine {
 
         let matcher = match &discovered {
             Some(d) => {
-                if let Ok(prov) = self.registry.get(&d.config.provider.provider_type) {
-                    report.provider_status = prov.check_status(&d.config.provider).ok();
-                }
+                report.provider_status = self.check_vault_provider_status(&d.config);
                 Some(d.config.build_rule_matcher()?)
             }
             None => None,
@@ -393,6 +422,45 @@ impl VaultEngine {
         Ok(report)
     }
 
+    /// Check live hardware/token status for a vault, automatically recognizing when the
+    /// configured Backup YubiKey / recovery key is connected while the Primary YubiKey is absent.
+    pub fn check_vault_provider_status(&self, config: &VaultConfig) -> Option<ProviderStatus> {
+        let primary_status = self
+            .registry
+            .get(&config.provider.provider_type)
+            .ok()
+            .and_then(|prov| prov.check_status(&config.provider).ok());
+
+        if matches!(primary_status, Some(ProviderStatus::Ready { .. })) {
+            return primary_status;
+        }
+
+        if let Some(ref backup) = config.recovery.backup_recipient {
+            if let Ok(bp) = self.registry.get(&backup.provider_type) {
+                let bcfg = backup.to_provider_config();
+                if let Ok(ProviderStatus::Ready {
+                    token_label,
+                    serial,
+                    touch_required,
+                }) = bp.check_status(&bcfg)
+                {
+                    let label = if token_label.to_ascii_lowercase().contains("yubikey") {
+                        "Backup YubiKey Connected".to_string()
+                    } else {
+                        format!("Backup {token_label}")
+                    };
+                    return Some(ProviderStatus::Ready {
+                        token_label: label,
+                        serial,
+                        touch_required,
+                    });
+                }
+            }
+        }
+
+        primary_status
+    }
+
     fn wrap_dek_for_vault(
         &self,
         config: &VaultConfig,
@@ -422,6 +490,32 @@ impl VaultEngine {
         observer: &dyn InteractionObserver,
     ) -> Result<DataEncryptionKey> {
         let aad_context = dek_aad_context(&header.vault_id);
+
+        // Smart active-token selection: if the primary key is NOT currently connected/ready,
+        // check whether a configured backup key IS ready and has a stanza in this file's header.
+        // This lets a Backup YubiKey #2 unwrap directly without prompting to insert Primary #1.
+        let primary_ready = self
+            .registry
+            .get(&config.provider.provider_type)
+            .ok()
+            .and_then(|p| p.check_status(&config.provider).ok())
+            .is_some_and(|st| matches!(st, ProviderStatus::Ready { .. }));
+
+        if !primary_ready {
+            if let Some(ref backup) = config.recovery.backup_recipient {
+                if let Some(backup_stanza) = header.recipients.iter().find(|r| {
+                    r.provider.as_str() == backup.provider_type
+                        && r.key_id.eq_ignore_ascii_case(&backup.key_id)
+                }) {
+                    if let Ok(bp) = self.registry.get(&backup.provider_type) {
+                        let bcfg = backup.to_provider_config();
+                        if matches!(bp.check_status(&bcfg), Ok(ProviderStatus::Ready { .. })) {
+                            return bp.unwrap_dek(&bcfg, backup_stanza, &aad_context, observer);
+                        }
+                    }
+                }
+            }
+        }
 
         // Try primary configured provider stanza first.
         if let Some(stanza) = header.recipients.iter().find(|r| {
@@ -473,6 +567,214 @@ impl VaultEngine {
         Err(BastionError::RecipientNotFound(
             config.provider.key_id.clone(),
         ))
+    }
+
+    /// Update a vault's Primary and/or Backup recipient keys (e.g., attaching Backup YubiKey #2
+    /// or rotating out a lost/stolen Primary YubiKey #1) and optionally stream-re-encrypt all
+    /// existing vault containers in-place with zero plaintext touching persistent storage.
+    pub fn rekey_vault(
+        &self,
+        req: RekeyVaultRequest,
+        observer: &dyn InteractionObserver,
+    ) -> Result<RekeyVaultReport> {
+        let canonical = fs::canonicalize(&req.vault_path)?;
+        let discovered = discover_vault(&canonical)?
+            .ok_or_else(|| BastionError::VaultNotFound(canonical.clone()))?;
+
+        let mut updated_config = discovered.config.clone();
+
+        if let Some(new_primary_raw) = req.new_primary_key_id {
+            let new_primary = new_primary_raw.trim().to_string();
+            if new_primary.is_empty() {
+                return Err(BastionError::Config(
+                    "new primary key_id must not be empty".into(),
+                ));
+            }
+            let primary_changed = !new_primary.eq_ignore_ascii_case(&updated_config.provider.key_id);
+            updated_config.provider.key_id = new_primary.clone();
+
+            if primary_changed {
+                updated_config.provider.card_serial = None;
+                if updated_config.provider.provider_type == PROVIDER_YUBIKEY_OPENPGP {
+                    let gpg_provider = YubiKeyOpenPgpProvider::new();
+                    updated_config.provider.public_key_armored =
+                        Some(gpg_provider.export_public_key_armored(&new_primary)?);
+                } else {
+                    updated_config.provider.public_key_armored = None;
+                }
+            } else if updated_config.provider.public_key_armored.is_none()
+                && updated_config.provider.provider_type == PROVIDER_YUBIKEY_OPENPGP
+            {
+                let gpg_provider = YubiKeyOpenPgpProvider::new();
+                updated_config.provider.public_key_armored =
+                    gpg_provider.export_public_key_armored(&new_primary).ok();
+            }
+        }
+
+        if let Some(serial_opt) = req.new_primary_card_serial {
+            updated_config.provider.card_serial = serial_opt
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+
+        if let Some(backup_change) = req.backup_recipient {
+            match backup_change {
+                Some(mut br) => {
+                    br.key_id = br.key_id.trim().to_string();
+                    if br.key_id.is_empty() {
+                        return Err(BastionError::Config(
+                            "backup recipient key_id must not be empty".into(),
+                        ));
+                    }
+                    if br.public_key_armored.is_none()
+                        && br.provider_type == PROVIDER_YUBIKEY_OPENPGP
+                    {
+                        let gpg_provider = YubiKeyOpenPgpProvider::new();
+                        br.public_key_armored =
+                            Some(gpg_provider.export_public_key_armored(&br.key_id)?);
+                    }
+                    updated_config.recovery.backup_recipient = Some(br);
+                    updated_config.recovery.strategy = "dual-key-backup-recipient".to_string();
+                    updated_config.recovery.verified_at = Utc::now();
+                }
+                None => {
+                    updated_config.recovery.backup_recipient = None;
+                    updated_config.recovery.strategy = "offline-master-key-backup".to_string();
+                    updated_config.recovery.verified_at = Utc::now();
+                }
+            }
+        }
+
+        if let Some(ref backup) = updated_config.recovery.backup_recipient {
+            if backup.provider_type == updated_config.provider.provider_type
+                && backup
+                    .key_id
+                    .eq_ignore_ascii_case(&updated_config.provider.key_id)
+            {
+                return Err(BastionError::Config(
+                    "backup recipient key must be different from the primary vault key".into(),
+                ));
+            }
+        }
+
+        updated_config.validate()?;
+
+        // Pre-flight verification: ensure the new primary (and backup, if configured) public keys
+        // can wrap a DEK before touching any encrypted files or updating `.bastion.toml`.
+        let preflight_dek = DataEncryptionKey::generate();
+        self.wrap_dek_for_vault(&updated_config, &preflight_dek, &NoopObserver)?;
+
+        let mut files_rekeyed = 0usize;
+        let mut files_skipped = 0usize;
+        let mut bytes_rekeyed = 0u64;
+
+        if req.reencrypt_existing_files {
+            let matcher = discovered.config.build_rule_matcher()?;
+            for entry in WalkDir::new(&discovered.root_dir)
+                .min_depth(1)
+                .sort_by_file_name()
+                .into_iter()
+                .filter_map(std::result::Result::ok)
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let file_path = entry.path();
+                let rel = file_path
+                    .strip_prefix(&discovered.root_dir)
+                    .unwrap_or(file_path);
+                if !matcher.should_manage(rel) {
+                    continue;
+                }
+                if !is_bastion_file(file_path)? {
+                    continue;
+                }
+
+                let parent = file_path.parent().ok_or_else(|| {
+                    BastionError::Config(format!(
+                        "invalid container path without parent: {}",
+                        file_path.display()
+                    ))
+                })?;
+
+                let src_file = File::open(file_path)?;
+                let mut reader = BufReader::new(src_file);
+                let (old_header, old_header_hash) = read_header(&mut reader)?;
+
+                if old_header.vault_id != discovered.config.vault.id {
+                    files_skipped += 1;
+                    continue;
+                }
+
+                let old_dek =
+                    self.unwrap_dek_for_vault(&discovered.config, &old_header, observer)?;
+                let new_dek = DataEncryptionKey::generate();
+                let new_recipients = self.wrap_dek_for_vault(&updated_config, &new_dek, observer)?;
+
+                let (mut new_header, _, _) = HeaderV1::new(
+                    updated_config.vault.id,
+                    old_header.original_filename.clone(),
+                    new_recipients,
+                );
+                new_header.chunk_size = old_header.chunk_size;
+
+                let tmp_path = parent.join(format!(".bastion.tmp.{}", Uuid::new_v4().simple()));
+                let stream_result = (|| -> Result<u64> {
+                    let tmp_file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp_path)?;
+                    let mut perms = tmp_file.metadata()?.permissions();
+                    perms.set_mode(0o600);
+                    let _ = tmp_file.set_permissions(perms);
+
+                    let mut writer = BufWriter::new(tmp_file);
+                    let bytes = reencrypt_container_streaming(
+                        &mut reader,
+                        &mut writer,
+                        &old_header,
+                        &old_header_hash,
+                        &old_dek,
+                        &new_header,
+                        &new_dek,
+                    )?;
+                    let inner_file = writer
+                        .into_inner()
+                        .map_err(|e| BastionError::Io(e.into_error()))?;
+                    fsync_full(&inner_file)?;
+                    Ok(bytes)
+                })();
+
+                drop(reader);
+
+                match stream_result {
+                    Ok(bytes) => {
+                        fs::rename(&tmp_path, file_path)?;
+                        files_rekeyed += 1;
+                        bytes_rekeyed = bytes_rekeyed.saturating_add(bytes);
+                    }
+                    Err(err) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        updated_config.save_toml(&discovered.config_path)?;
+
+        Ok(RekeyVaultReport {
+            vault_root: discovered.root_dir,
+            config_path: discovered.config_path,
+            primary_key_id: updated_config.provider.key_id,
+            backup_key_id: updated_config
+                .recovery
+                .backup_recipient
+                .map(|b| b.key_id),
+            files_rekeyed,
+            files_skipped,
+            bytes_rekeyed,
+        })
     }
 
     /// Encrypt a single file or directory batch inside an initialized bastion vault.
@@ -795,7 +1097,7 @@ mod tests {
     use super::*;
     use crate::ephemeral::IsolatedDirWorkspace;
     use crate::provider::software_mock::SoftwareMockProvider;
-    use crate::provider::{NoopObserver, PROVIDER_MOCK_MEMORY};
+    use crate::provider::PROVIDER_MOCK_MEMORY;
 
     fn engine_with_mock() -> (VaultEngine, String) {
         let mock = Arc::new(SoftwareMockProvider::new());
@@ -961,5 +1263,179 @@ mod tests {
             .decrypt_file_to_writer(enc_path, &mut recovered, &NoopObserver)
             .unwrap();
         assert_eq!(recovered, b"Important tax return");
+    }
+
+    #[test]
+    fn rekey_vault_adds_backup_and_rotates_out_lost_primary() {
+        let mock = Arc::new(SoftwareMockProvider::new());
+        let key1 = mock.add_key("YUBIKEY-1");
+        let key2 = mock.add_key("YUBIKEY-2-BACKUP");
+        let key3 = mock.add_key("YUBIKEY-3-REPLACEMENT");
+
+        let mut reg = ProviderRegistry::with_defaults();
+        reg.register(mock.clone());
+        let engine = VaultEngine::with_registry(reg);
+
+        let vault_dir = tempfile::tempdir().unwrap();
+        engine
+            .init_vault(InitVaultRequest {
+                directory: vault_dir.path().to_path_buf(),
+                name: Some("Dual YubiKey Vault".into()),
+                provider_type: PROVIDER_MOCK_MEMORY.into(),
+                key_id: key1.clone(),
+                require_hardware_token: false,
+                require_touch_prompt: false,
+                card_serial: None,
+                public_key_armored: None,
+                filename_mode: FilenameMode::AppendExtension,
+                backup_recipient: None,
+                acknowledged_offline_backup: true,
+                force: false,
+            })
+            .unwrap();
+
+        // Multi-chunk (> 64 KiB) file to exercise streaming chunk re-encryption.
+        let payload: Vec<u8> = (0..150_000).map(|i| ((i * 73 + 11) & 0xFF) as u8).collect();
+        let file_path = vault_dir.path().join("ledger.bin");
+        fs::write(&file_path, &payload).unwrap();
+        let batch = engine
+            .encrypt_paths(&[file_path], false, false, &NoopObserver)
+            .unwrap();
+        let enc_path = batch.encrypted[0].encrypted_path.clone();
+
+        // Phase 1: Attach Backup Key #2 and stream-re-encrypt existing vault files.
+        let add_backup_report = engine
+            .rekey_vault(
+                RekeyVaultRequest {
+                    vault_path: vault_dir.path().to_path_buf(),
+                    new_primary_key_id: None,
+                    new_primary_card_serial: None,
+                    backup_recipient: Some(Some(BackupRecipientConfig {
+                        provider_type: PROVIDER_MOCK_MEMORY.into(),
+                        key_id: key2.clone(),
+                        public_key_armored: None,
+                    })),
+                    reencrypt_existing_files: true,
+                },
+                &NoopObserver,
+            )
+            .unwrap();
+        assert_eq!(add_backup_report.files_rekeyed, 1);
+        assert_eq!(add_backup_report.bytes_rekeyed, payload.len() as u64);
+        assert_eq!(add_backup_report.primary_key_id, key1);
+        assert_eq!(add_backup_report.backup_key_id.as_deref(), Some(key2.as_str()));
+
+        // Verify header now contains both Key #1 and Key #2.
+        let hdr = inspect_file_header(&enc_path).unwrap().unwrap();
+        assert_eq!(hdr.recipients.len(), 2);
+
+        // Simulate losing Key #1: remove Key #1 from the provider; Key #2 must still decrypt.
+        mock.remove_key(&key1);
+        let mut recovered_via_backup = Vec::new();
+        engine
+            .decrypt_file_to_writer(&enc_path, &mut recovered_via_backup, &NoopObserver)
+            .unwrap();
+        assert_eq!(recovered_via_backup, payload);
+
+        // Phase 2: Rotate Primary Key from lost #1 to replacement #3 (unwrapping via Backup #2).
+        let rotate_report = engine
+            .rekey_vault(
+                RekeyVaultRequest {
+                    vault_path: vault_dir.path().to_path_buf(),
+                    new_primary_key_id: Some(key3.clone()),
+                    new_primary_card_serial: None,
+                    backup_recipient: None, // keep Backup Key #2
+                    reencrypt_existing_files: true,
+                },
+                &NoopObserver,
+            )
+            .unwrap();
+        assert_eq!(rotate_report.files_rekeyed, 1);
+        assert_eq!(rotate_report.primary_key_id, key3);
+        assert_eq!(rotate_report.backup_key_id.as_deref(), Some(key2.as_str()));
+
+        // Verify Key #1 is no longer in the container header and cannot decrypt.
+        let hdr2 = inspect_file_header(&enc_path).unwrap().unwrap();
+        let recipient_ids: Vec<&str> = hdr2.recipients.iter().map(|r| r.key_id.as_str()).collect();
+        assert!(!recipient_ids.contains(&key1.as_str()));
+        assert!(recipient_ids.contains(&key3.as_str()));
+        assert!(recipient_ids.contains(&key2.as_str()));
+
+        // Both Key #3 (new primary) and Key #2 (backup) decrypt identically.
+        let mut recovered_via_new_primary = Vec::new();
+        engine
+            .decrypt_file_to_writer(&enc_path, &mut recovered_via_new_primary, &NoopObserver)
+            .unwrap();
+        assert_eq!(recovered_via_new_primary, payload);
+
+        mock.remove_key(&key3);
+        let mut recovered_via_backup_again = Vec::new();
+        engine
+            .decrypt_file_to_writer(&enc_path, &mut recovered_via_backup_again, &NoopObserver)
+            .unwrap();
+        assert_eq!(recovered_via_backup_again, payload);
+    }
+
+    #[test]
+    fn backup_key_auto_selected_for_status_and_decrypt_when_primary_unavailable() {
+        let mock = Arc::new(SoftwareMockProvider::new());
+        let primary_key = mock.add_key("PRIMARY-YUBIKEY");
+        let backup_key = mock.add_key("BACKUP-YUBIKEY");
+
+        let mut reg = ProviderRegistry::with_defaults();
+        reg.register(mock.clone());
+        let engine = VaultEngine::with_registry(reg);
+
+        let vault_dir = tempfile::tempdir().unwrap();
+        engine
+            .init_vault(InitVaultRequest {
+                directory: vault_dir.path().to_path_buf(),
+                name: Some("Auto-Select Vault".into()),
+                provider_type: PROVIDER_MOCK_MEMORY.into(),
+                key_id: primary_key.clone(),
+                require_hardware_token: false,
+                require_touch_prompt: false,
+                card_serial: None,
+                public_key_armored: None,
+                filename_mode: FilenameMode::AppendExtension,
+                backup_recipient: Some(BackupRecipientConfig {
+                    provider_type: PROVIDER_MOCK_MEMORY.into(),
+                    key_id: backup_key.clone(),
+                    public_key_armored: None,
+                }),
+                acknowledged_offline_backup: true,
+                force: false,
+            })
+            .unwrap();
+
+        let file_path = vault_dir.path().join("secret.txt");
+        fs::write(&file_path, b"Dual YubiKey plaintext").unwrap();
+        let batch = engine
+            .encrypt_paths(&[file_path], false, false, &NoopObserver)
+            .unwrap();
+        let enc_path = &batch.encrypted[0].encrypted_path;
+
+        // Disconnect Primary Key while Backup Key remains connected.
+        mock.remove_key(&primary_key);
+
+        let scan = engine
+            .scan_directory(vault_dir.path(), false, false, false, &NoopObserver)
+            .unwrap();
+        assert_eq!(scan.backup_key_id.as_deref(), Some(backup_key.as_str()));
+        match scan.provider_status {
+            Some(ProviderStatus::Ready { token_label, .. }) => {
+                assert!(
+                    token_label.to_ascii_lowercase().contains("backup"),
+                    "expected backup token label, got: {token_label}"
+                );
+            }
+            other => panic!("expected Backup Ready status, got: {other:?}"),
+        }
+
+        let mut recovered = Vec::new();
+        engine
+            .decrypt_file_to_writer(enc_path, &mut recovered, &NoopObserver)
+            .unwrap();
+        assert_eq!(recovered, b"Dual YubiKey plaintext");
     }
 }

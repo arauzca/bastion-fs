@@ -61,6 +61,7 @@ struct VaultScanReportDTO: Codable, Sendable {
     let vault_name: String?
     let provider_type: String?
     let key_id: String?
+    let backup_key_id: String?
     let provider_status: ProviderStatusDTO?
     let entries: [ScannedEntryDTO]
     let encrypted_count: Int
@@ -134,6 +135,26 @@ struct InitVaultResponseDTO: Codable, Sendable {
     let config_path: String
 }
 
+struct RekeyVaultRequestDTO: Encodable, Sendable {
+    let vault_path: String
+    let new_primary_key_id: String?
+    let new_primary_card_serial: String?
+    let clear_primary_card_serial: Bool
+    let update_backup_recipient: Bool
+    let backup_key_id: String?
+    let reencrypt_existing_files: Bool
+}
+
+struct RekeyVaultReportDTO: Codable, Sendable {
+    let vault_root: String
+    let config_path: String
+    let primary_key_id: String
+    let backup_key_id: String?
+    let files_rekeyed: Int
+    let files_skipped: Int
+    let bytes_rekeyed: UInt64
+}
+
 struct CleanupReportDTO: Codable, Sendable {
     let volume_id: String
     let raw_disk: String
@@ -202,6 +223,17 @@ enum BastionBridge {
             bastion_ffi_init_vault(cJson)
         }
         return try decodeResponse(ptr, as: InitVaultResponseDTO.self)
+    }
+
+    static func rekeyVault(_ request: RekeyVaultRequestDTO) throws -> RekeyVaultReportDTO {
+        let encoded = try JSONEncoder().encode(request)
+        guard let jsonStr = String(data: encoded, encoding: .utf8) else {
+            throw BastionBridgeError.decodingError("Failed to encode rekey request")
+        }
+        let ptr = jsonStr.withCString { cJson in
+            bastion_ffi_rekey_vault(cJson)
+        }
+        return try decodeResponse(ptr, as: RekeyVaultReportDTO.self)
     }
 
     static func encryptPath(

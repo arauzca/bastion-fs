@@ -472,7 +472,35 @@ impl KeyProvider for YubiKeyOpenPgpProvider {
         let connected_aid = self.connected_card_aid();
 
         if !config.require_hardware_token {
-            if matched.is_some() {
+            if let Some(k) = matched {
+                // If this key is actually a physical smartcard stub (e.g., Backup YubiKey #2),
+                // verify that its specific YubiKey is currently inserted rather than blindly
+                // reporting Ready when another card (or no card) is connected.
+                if k.encryption_hardware_backed {
+                    let expected = config
+                        .card_serial
+                        .as_deref()
+                        .or(k.encryption_card_serial.as_deref());
+                    if let Some(aid) = connected_aid {
+                        if expected.is_none_or(|exp| serial_matches(&aid, exp)) {
+                            return Ok(ProviderStatus::Ready {
+                                token_label: "YubiKey OpenPGP Card".into(),
+                                serial: Some(aid),
+                                touch_required: config.require_touch_prompt,
+                            });
+                        }
+                        return Ok(ProviderStatus::EncryptionOnly {
+                            reason: format!(
+                                "Connected OpenPGP card ({aid}) does not match expected hardware key"
+                            ),
+                            expected_serial: expected.map(str::to_string),
+                        });
+                    }
+                    return Ok(ProviderStatus::EncryptionOnly {
+                        reason: "Hardware YubiKey for this key is not currently inserted".into(),
+                        expected_serial: expected.map(str::to_string),
+                    });
+                }
                 return Ok(ProviderStatus::Ready {
                     token_label: "GnuPG OpenPGP Keyring".into(),
                     serial: connected_aid,

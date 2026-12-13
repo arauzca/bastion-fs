@@ -34,6 +34,10 @@ impl SoftwareMockProvider {
         self.keys.lock().unwrap().insert(id.clone(), secret);
         id
     }
+
+    pub fn remove_key(&self, key_id: &str) {
+        self.keys.lock().unwrap().remove(key_id);
+    }
 }
 
 impl Default for SoftwareMockProvider {

@@ -216,3 +216,108 @@ pub fn decrypt_chunks<R: Read, W: Write>(
 
     Ok(total_plaintext)
 }
+
+/// Stream-re-encrypt ciphertext directly from `reader` into `writer` in 64 KiB `Zeroizing` RAM
+/// buffers without writing plaintext to disk. Preserves exact chunk framing while rotating the
+/// payload key, nonce prefix, and header hash AAD binding.
+#[allow(clippy::too_many_arguments)]
+pub fn reencrypt_chunks<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    old_payload_key: &LockedBytes<32>,
+    old_nonce_prefix: &[u8; NONCE_PREFIX_SIZE],
+    old_header_hash: &[u8; 32],
+    new_payload_key: &LockedBytes<32>,
+    new_nonce_prefix: &[u8; NONCE_PREFIX_SIZE],
+    new_header_hash: &[u8; 32],
+    chunk_size: usize,
+) -> Result<u64> {
+    if chunk_size == 0 {
+        return Err(BastionError::Crypto("chunk_size must be > 0".into()));
+    }
+
+    let old_cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(old_payload_key.as_bytes()));
+    let new_cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(new_payload_key.as_bytes()));
+    let ct_chunk_cap = chunk_size
+        .checked_add(TAG_SIZE)
+        .ok_or_else(|| BastionError::Crypto("chunk_size overflow".into()))?;
+
+    let mut cur_buf = Zeroizing::new(vec![0u8; ct_chunk_cap]);
+    let mut next_buf = Zeroizing::new(vec![0u8; ct_chunk_cap]);
+
+    let mut cur_len = read_chunk_full(reader, &mut cur_buf)?;
+    if cur_len < TAG_SIZE {
+        return Err(BastionError::Integrity(
+            "ciphertext truncated before first authentication tag".into(),
+        ));
+    }
+
+    let mut total_plaintext = 0u64;
+    let mut seq: u32 = 0;
+
+    loop {
+        let next_len = read_chunk_full(reader, &mut next_buf)?;
+        let is_last = next_len == 0;
+
+        if cur_len < TAG_SIZE {
+            return Err(BastionError::Integrity(format!(
+                "ciphertext chunk {seq} shorter than authentication tag"
+            )));
+        }
+        if !is_last && cur_len != ct_chunk_cap {
+            return Err(BastionError::Integrity(format!(
+                "unexpected short non-final chunk {seq} ({cur_len} bytes)"
+            )));
+        }
+
+        let pt_len = cur_len - TAG_SIZE;
+        let old_nonce = build_chunk_nonce(old_nonce_prefix, seq, is_last);
+        let old_aad = build_chunk_aad(old_header_hash, is_last);
+        let old_tag = *Tag::from_slice(&cur_buf[pt_len..cur_len]);
+
+        old_cipher
+            .decrypt_in_place_detached(
+                Nonce::from_slice(&old_nonce),
+                &old_aad,
+                &mut cur_buf[..pt_len],
+                &old_tag,
+            )
+            .map_err(|_| {
+                BastionError::Integrity(format!(
+                    "AEAD authentication failed at chunk {seq} during re-key"
+                ))
+            })?;
+
+        let new_nonce = build_chunk_nonce(new_nonce_prefix, seq, is_last);
+        let new_aad = build_chunk_aad(new_header_hash, is_last);
+        let new_tag = new_cipher
+            .encrypt_in_place_detached(
+                Nonce::from_slice(&new_nonce),
+                &new_aad,
+                &mut cur_buf[..pt_len],
+            )
+            .map_err(|e| {
+                BastionError::Crypto(format!("AEAD re-encryption failed at chunk {seq}: {e}"))
+            })?;
+
+        if pt_len > 0 {
+            writer.write_all(&cur_buf[..pt_len])?;
+            total_plaintext = total_plaintext
+                .checked_add(pt_len as u64)
+                .ok_or_else(|| BastionError::Crypto("re-encrypted size overflow".into()))?;
+        }
+        writer.write_all(new_tag.as_slice())?;
+
+        if is_last {
+            break;
+        }
+
+        seq = seq
+            .checked_add(1)
+            .ok_or_else(|| BastionError::Integrity("chunk counter overflow".into()))?;
+        std::mem::swap(&mut cur_buf, &mut next_buf);
+        cur_len = next_len;
+    }
+
+    Ok(total_plaintext)
+}

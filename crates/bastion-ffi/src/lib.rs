@@ -23,7 +23,7 @@ use bastion_core::provider::{
     PROVIDER_YUBIKEY_OPENPGP,
 };
 use bastion_core::recovery::{disaster_recovery_checklist, RECOVERY_CONFIRMATION_PHRASE};
-use bastion_core::vault::{InitVaultRequest, OpenOptionsConfig, VaultEngine};
+use bastion_core::vault::{InitVaultRequest, OpenOptionsConfig, RekeyVaultRequest, VaultEngine};
 
 #[derive(Serialize)]
 struct FfiEnvelope<T: Serialize> {
@@ -213,6 +213,24 @@ struct FfiInitVaultPayload {
     force: Option<bool>,
 }
 
+fn default_reencrypt_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct FfiRekeyVaultPayload {
+    vault_path: String,
+    new_primary_key_id: Option<String>,
+    new_primary_card_serial: Option<String>,
+    #[serde(default)]
+    clear_primary_card_serial: bool,
+    #[serde(default)]
+    update_backup_recipient: bool,
+    backup_key_id: Option<String>,
+    #[serde(default = "default_reencrypt_true")]
+    reencrypt_existing_files: bool,
+}
+
 #[derive(Serialize)]
 struct FfiRecoveryStep {
     title: String,
@@ -328,6 +346,60 @@ pub unsafe extern "C" fn bastion_ffi_init_vault(request_json: *const c_char) -> 
             .map_err(|e| e.to_string())?;
 
         Ok(serde_json::json!({ "config_path": cfg_path }))
+    })();
+    to_c_json(res)
+}
+
+/// Update a vault's Primary and/or Backup recipient keys and optionally stream-re-encrypt
+/// all existing `.bastion` files in-place with zero plaintext touching SSD.
+///
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn bastion_ffi_rekey_vault(request_json: *const c_char) -> *mut c_char {
+    let res = (|| {
+        let raw = read_c_str(request_json)?;
+        let req: FfiRekeyVaultPayload =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid rekey request JSON: {e}"))?;
+
+        let vault_path = PathBuf::from(&req.vault_path);
+        let discovered = bastion_core::config::discover_vault(&vault_path)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no .bastion.toml vault found at {}", vault_path.display()))?;
+        let provider_type = discovered.config.provider.provider_type.clone();
+
+        let new_primary_card_serial = if req.clear_primary_card_serial {
+            Some(None)
+        } else {
+            req.new_primary_card_serial.map(Some)
+        };
+
+        let backup_recipient = if req.update_backup_recipient {
+            match req.backup_key_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                Some(bk) => Some(Some(BackupRecipientConfig {
+                    provider_type,
+                    key_id: bk,
+                    public_key_armored: None,
+                })),
+                None => Some(None),
+            }
+        } else {
+            None
+        };
+
+        let engine = VaultEngine::new_for_gui();
+        engine
+            .rekey_vault(
+                RekeyVaultRequest {
+                    vault_path,
+                    new_primary_key_id: req.new_primary_key_id,
+                    new_primary_card_serial,
+                    backup_recipient,
+                    reencrypt_existing_files: req.reencrypt_existing_files,
+                },
+                &NoopObserver,
+            )
+            .map_err(|e| e.to_string())
     })();
     to_c_json(res)
 }
@@ -612,11 +684,7 @@ pub unsafe extern "C" fn bastion_ffi_check_token_presence(
             let path = PathBuf::from(dir_str);
             if let Ok(Some(discovered)) = bastion_core::config::discover_vault(&path) {
                 let engine = VaultEngine::new_for_gui();
-                engine
-                    .registry()
-                    .get(&discovered.config.provider.provider_type)
-                    .ok()
-                    .and_then(|prov| prov.check_status(&discovered.config.provider).ok())
+                engine.check_vault_provider_status(&discovered.config)
             } else {
                 None
             }

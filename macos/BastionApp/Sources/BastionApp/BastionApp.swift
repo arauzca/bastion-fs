@@ -177,11 +177,17 @@ struct BastionApp: App {
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
 
+                Button("Manage Vault Keys & Recovery...") {
+                    model.showManageKeysSheet = true
+                }
+                .keyboardShortcut("k", modifiers: [.command, .shift])
+                .disabled(model.scanReport?.config_path == nil || model.isRekeyingVault)
+
                 Button("Lock YubiKey Session Now") {
                     model.lockTokenNow()
                 }
                 .keyboardShortcut("l", modifiers: [.command, .shift])
-                .disabled(model.hardwarePromptSession != nil)
+                .disabled(model.hardwarePromptSession != nil || model.isRekeyingVault)
 
                 Button("Cleanup Orphaned RAM Volumes") {
                     model.cleanupOrphanedMounts()
@@ -263,7 +269,10 @@ struct ContentView: View {
         } detail: {
             VStack(spacing: 0) {
                 if let report = model.scanReport, report.config_path != nil {
-                    VaultHeaderBanner(report: report)
+                    VaultHeaderBanner(
+                        report: report,
+                        onManageKeys: { model.showManageKeysSheet = true }
+                    )
                 }
 
                 if !model.activeSessions.isEmpty {
@@ -271,6 +280,22 @@ struct ContentView: View {
                         sessions: model.activeSessions,
                         onClose: { model.closeSession($0) }
                     )
+                }
+
+                if let notice = model.statusNotice {
+                    HStack {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text(notice)
+                            .font(.callout)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Dismiss") { model.statusNotice = nil }
+                            .buttonStyle(.borderless)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.green.opacity(0.1))
                 }
 
                 if let err = model.errorMessage {
@@ -348,6 +373,9 @@ struct ContentView: View {
         .sheet(isPresented: $model.showInitVaultSheet) {
             InitVaultSheet(model: model)
         }
+        .sheet(isPresented: $model.showManageKeysSheet) {
+            ManageVaultKeysSheet(model: model)
+        }
         .sheet(isPresented: $model.showGoToFolderSheet) {
             GoToFolderSheet(model: model)
         }
@@ -397,6 +425,7 @@ struct ContentView: View {
 
 struct VaultHeaderBanner: View {
     let report: VaultScanReportDTO
+    let onManageKeys: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
@@ -407,9 +436,20 @@ struct VaultHeaderBanner: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(report.vault_name ?? "Encrypted Vault")
                     .font(.headline)
-                Text("Provider: \(report.provider_type ?? "-") • Key: \(String((report.key_id ?? "").suffix(16)))")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text("Provider: \(report.provider_type ?? "-") • Primary: \(String((report.key_id ?? "").suffix(16)))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    if let backup = report.backup_key_id, !backup.isEmpty {
+                        Label("Backup: \(String(backup.suffix(16)))", systemImage: "key.2.on.ring.fill")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.blue)
+                    } else {
+                        Label("No Backup Key", systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
             }
 
             Spacer()
@@ -425,6 +465,14 @@ struct VaultHeaderBanner: View {
                     Label("\(report.corrupted_count) Corrupted", systemImage: "exclamationmark.octagon.fill")
                         .foregroundStyle(.red)
                 }
+
+                Button {
+                    onManageKeys()
+                } label: {
+                    Label("Manage Keys…", systemImage: "key.2.on.ring")
+                }
+                .controlSize(.small)
+                .help("Attach a Backup YubiKey or rotate Primary/Backup vault keys (⇧⌘K)")
             }
             .font(.caption.weight(.medium))
         }
@@ -443,6 +491,9 @@ struct TokenStatusPill: View {
         if let st = status {
             switch st.state {
             case "ready":
+                if st.token_label?.localizedCaseInsensitiveContains("backup") == true {
+                    return ("Backup YubiKey Connected", .blue, "checkmark.shield.fill")
+                }
                 return ("Token Connected", .green, "checkmark.shield.fill")
             case "encryption_only":
                 return ("Token Unplugged (Encrypt-Only)", .orange, "key.slash")
@@ -508,7 +559,7 @@ struct TokenLockControlView: View {
                 } label: {
                     Label("Lock YubiKey Now", systemImage: "lock.fill")
                 }
-                .disabled(model.hardwarePromptSession != nil)
+                .disabled(model.hardwarePromptSession != nil || model.isRekeyingVault)
 
                 Divider()
 
@@ -540,7 +591,7 @@ struct TokenLockControlView: View {
                 } label: {
                     Label("Lock Now", systemImage: "lock.fill")
                 }
-                .disabled(model.hardwarePromptSession != nil)
+                .disabled(model.hardwarePromptSession != nil || model.isRekeyingVault)
                 .help("Lock YubiKey Session Immediately (⇧⌘L)")
             }
         }
@@ -797,15 +848,29 @@ struct HardwarePromptSheet: View {
 }
 
 struct InitVaultSheet: View {
+    private static let customKeySentinel = "__custom__"
+
     @Bindable var model: BastionViewModel
     @State private var vaultName: String = ""
     @State private var selectedKeyId: String = ""
-    @State private var recoveryKeyId: String = ""
+    @State private var backupSelection: String = ""
+    @State private var customRecoveryKeyId: String = ""
     @State private var confirmationText: String = ""
     @State private var requireHardware: Bool = true
 
     private var availableKeys: [KeyDescriptorDTO] {
         model.providers.flatMap(\.keys)
+    }
+
+    private var backupCandidates: [KeyDescriptorDTO] {
+        availableKeys.filter { $0.key_id.caseInsensitiveCompare(selectedKeyId) != .orderedSame }
+    }
+
+    private var effectiveRecoveryKeyId: String {
+        if backupSelection == Self.customKeySentinel {
+            return customRecoveryKeyId.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return backupSelection.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var requiredPhrase: String {
@@ -825,13 +890,31 @@ struct InitVaultSheet: View {
                 if !availableKeys.isEmpty {
                     Picker("Primary Key", selection: $selectedKeyId) {
                         ForEach(availableKeys) { k in
-                            Text("\(k.label) (\(String(k.key_id.suffix(16))))").tag(k.key_id)
+                            Text(keyDisplayLabel(k)).tag(k.key_id)
+                        }
+                    }
+                    .onChange(of: selectedKeyId) { _, newValue in
+                        if backupSelection.caseInsensitiveCompare(newValue) == .orderedSame {
+                            backupSelection = ""
                         }
                     }
                 } else {
                     TextField("OpenPGP Key Fingerprint", text: $selectedKeyId)
                 }
-                TextField("Optional Recovery Key Fingerprint", text: $recoveryKeyId)
+
+                Picker("Backup / Recovery Key", selection: $backupSelection) {
+                    Text("None").tag("")
+                    ForEach(backupCandidates) { k in
+                        Text(keyDisplayLabel(k)).tag(k.key_id)
+                    }
+                    Divider()
+                    Text("Custom Fingerprint…").tag(Self.customKeySentinel)
+                }
+
+                if backupSelection == Self.customKeySentinel {
+                    TextField("Recovery Key Fingerprint", text: $customRecoveryKeyId)
+                }
+
                 Toggle("Require Hardware Smartcard Token (YubiKey)", isOn: $requireHardware)
             }
 
@@ -841,11 +924,11 @@ struct InitVaultSheet: View {
                 Label("Disaster Recovery Warning", systemImage: "exclamationmark.shield.fill")
                     .font(.headline)
                     .foregroundStyle(.orange)
-                Text("Private keys cannot be extracted from a YubiKey. Before encrypting real data, ensure you have an offline backup of your master key stored in physical security (see docs/DISASTER_RECOVERY.md).")
+                Text("Private keys cannot be extracted from a YubiKey. Before encrypting real data, attach a Backup YubiKey above or maintain an offline backup of your master key stored in physical security (see docs/DISASTER_RECOVERY.md).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                TextField("Type '\(requiredPhrase)' to confirm offline backup", text: $confirmationText)
+                TextField("Type '\(requiredPhrase)' to confirm recovery plan", text: $confirmationText)
                     .textFieldStyle(.roundedBorder)
             }
 
@@ -858,7 +941,7 @@ struct InitVaultSheet: View {
                         name: vaultName,
                         keyId: selectedKeyId,
                         cardSerial: nil,
-                        recoveryKeyId: recoveryKeyId,
+                        recoveryKeyId: effectiveRecoveryKeyId,
                         requireHardware: requireHardware,
                         acknowledged: confirmationText.trimmingCharacters(in: .whitespacesAndNewlines) == requiredPhrase
                     )
@@ -871,12 +954,233 @@ struct InitVaultSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 540)
+        .frame(width: 560)
         .onAppear {
+            model.refreshProviders()
             if selectedKeyId.isEmpty, let first = availableKeys.first {
                 selectedKeyId = first.key_id
             }
         }
+    }
+
+    private func keyDisplayLabel(_ k: KeyDescriptorDTO) -> String {
+        let kind = k.hardware_backed ? "YubiKey" : "Software"
+        return "\(k.label) [\(kind)] (\(String(k.key_id.suffix(16))))"
+    }
+}
+
+struct ManageVaultKeysSheet: View {
+    private static let customKeySentinel = "__custom__"
+
+    @Bindable var model: BastionViewModel
+    @State private var primarySelection: String = ""
+    @State private var customPrimaryKeyId: String = ""
+    @State private var backupSelection: String = ""
+    @State private var customBackupKeyId: String = ""
+    @State private var reencryptExistingFiles: Bool = true
+    @State private var initialized: Bool = false
+
+    private var availableKeys: [KeyDescriptorDTO] {
+        model.providers.flatMap(\.keys)
+    }
+
+    private var currentPrimaryKeyId: String {
+        model.scanReport?.key_id ?? ""
+    }
+
+    private var currentBackupKeyId: String {
+        model.scanReport?.backup_key_id ?? ""
+    }
+
+    private var effectivePrimaryKeyId: String {
+        if primarySelection == Self.customKeySentinel {
+            return customPrimaryKeyId.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return primarySelection.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var effectiveBackupKeyId: String {
+        if backupSelection == Self.customKeySentinel {
+            return customBackupKeyId.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return backupSelection.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var backupCandidates: [KeyDescriptorDTO] {
+        availableKeys.filter {
+            $0.key_id.caseInsensitiveCompare(effectivePrimaryKeyId) != .orderedSame
+        }
+    }
+
+    private var primaryChanged: Bool {
+        effectivePrimaryKeyId.caseInsensitiveCompare(currentPrimaryKeyId) != .orderedSame
+    }
+
+    private var backupChanged: Bool {
+        effectiveBackupKeyId.caseInsensitiveCompare(currentBackupKeyId) != .orderedSame
+    }
+
+    private var samePrimaryAndBackup: Bool {
+        !effectiveBackupKeyId.isEmpty
+            && effectiveBackupKeyId.caseInsensitiveCompare(effectivePrimaryKeyId) == .orderedSame
+    }
+
+    private var canSubmit: Bool {
+        !model.isRekeyingVault
+            && !effectivePrimaryKeyId.isEmpty
+            && !samePrimaryAndBackup
+            && (primaryChanged || backupChanged || reencryptExistingFiles)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Image(systemName: "key.2.on.ring.fill")
+                    .font(.title2)
+                    .foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Manage Vault Keys & Dual-YubiKey Recovery")
+                        .font(.title3.weight(.semibold))
+                    Text(model.scanReport?.vault_root ?? model.currentDirectory.path)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Form {
+                Picker("Primary Key", selection: $primarySelection) {
+                    if !currentPrimaryKeyId.isEmpty
+                        && !availableKeys.contains(where: { $0.key_id.caseInsensitiveCompare(currentPrimaryKeyId) == .orderedSame })
+                    {
+                        Text("Current Primary (\(String(currentPrimaryKeyId.suffix(16))))")
+                            .tag(currentPrimaryKeyId)
+                    }
+                    ForEach(availableKeys) { k in
+                        Text(keyDisplayLabel(k)).tag(k.key_id)
+                    }
+                    Divider()
+                    Text("Custom Fingerprint…").tag(Self.customKeySentinel)
+                }
+                .onChange(of: primarySelection) { _, _ in
+                    if samePrimaryAndBackup {
+                        backupSelection = ""
+                    }
+                }
+
+                if primarySelection == Self.customKeySentinel {
+                    TextField("Primary Key Fingerprint", text: $customPrimaryKeyId)
+                }
+
+                Picker("Backup / Recovery Key", selection: $backupSelection) {
+                    Text("None (Single Key Only)").tag("")
+                    if !currentBackupKeyId.isEmpty
+                        && currentBackupKeyId.caseInsensitiveCompare(effectivePrimaryKeyId) != .orderedSame
+                        && !backupCandidates.contains(where: { $0.key_id.caseInsensitiveCompare(currentBackupKeyId) == .orderedSame })
+                    {
+                        Text("Current Backup (\(String(currentBackupKeyId.suffix(16))))")
+                            .tag(currentBackupKeyId)
+                    }
+                    ForEach(backupCandidates) { k in
+                        Text(keyDisplayLabel(k)).tag(k.key_id)
+                    }
+                    Divider()
+                    Text("Custom Fingerprint…").tag(Self.customKeySentinel)
+                }
+
+                if backupSelection == Self.customKeySentinel {
+                    TextField("Backup Key Fingerprint", text: $customBackupKeyId)
+                }
+
+                Toggle("Re-encrypt all existing .bastion files in RAM", isOn: $reencryptExistingFiles)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                if samePrimaryAndBackup {
+                    Label("Primary Key and Backup Key must be different keys.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else {
+                    Text(
+                        reencryptExistingFiles
+                            ? "Re-keying streams every .bastion file in 64 KiB zeroized RAM chunks with fresh per-file encryption keys (zero plaintext on SSD). Keep one currently authorized YubiKey plugged in for a single PIN unlock."
+                            : "Config-only mode updates .bastion.toml for future files only. Previously encrypted files will not include the new key until re-encrypted."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+
+                if primaryChanged {
+                    Label(
+                        "Rotating the Primary Key with re-encryption enabled revokes the previous primary key from all updated vault files.",
+                        systemImage: "shield.lefthalf.filled"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.blue)
+                }
+            }
+
+            if model.isRekeyingVault {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Re-encrypting vault files in RAM — complete any YubiKey PIN or touch prompt…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+            }
+
+            if let err = model.errorMessage {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
+            }
+
+            HStack {
+                Button {
+                    model.refreshProviders()
+                } label: {
+                    Label("Refresh Keys", systemImage: "arrow.clockwise")
+                }
+                .disabled(model.isRekeyingVault)
+
+                Spacer()
+
+                Button("Cancel") {
+                    model.showManageKeysSheet = false
+                }
+                .keyboardShortcut(.cancelAction)
+                .disabled(model.isRekeyingVault)
+
+                Button(reencryptExistingFiles ? "Save & Re-key Vault" : "Update Config Only") {
+                    model.rekeyCurrentVault(
+                        newPrimaryKeyId: effectivePrimaryKeyId,
+                        updateBackup: true,
+                        backupKeyId: effectiveBackupKeyId.isEmpty ? nil : effectiveBackupKeyId,
+                        reencryptExistingFiles: reencryptExistingFiles
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canSubmit)
+            }
+        }
+        .padding(22)
+        .frame(width: 580)
+        .interactiveDismissDisabled(model.isRekeyingVault)
+        .onAppear {
+            model.refreshProviders()
+            if !initialized {
+                primarySelection = currentPrimaryKeyId
+                backupSelection = currentBackupKeyId
+                initialized = true
+            }
+        }
+    }
+
+    private func keyDisplayLabel(_ k: KeyDescriptorDTO) -> String {
+        let kind = k.hardware_backed ? "YubiKey" : "Software"
+        return "\(k.label) [\(kind)] (\(String(k.key_id.suffix(16))))"
     }
 }
 

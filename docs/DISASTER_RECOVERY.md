@@ -35,7 +35,41 @@ Follow this protocol **before** storing irreplaceable data in a `bastion-fs` fol
 
 ## 2. Provision a Backup YubiKey (Fastest Recovery)
 
-The simplest operational recovery is loading the **exact same encryption subkey** onto a second YubiKey while still in your offline environment:
+### 2A. Dual On-Chip YubiKeys (No Offline Master Key Required)
+
+If your primary YubiKey's OpenPGP keys were generated **directly on-chip** (so the private key never existed off the hardware token), you can achieve full hardware-only redundancy by generating a **second independent on-chip OpenPGP keypair on Backup YubiKey #2** and wrapping every `.bastion` file's DEK to **both YubiKeys**:
+
+1. **Generate an independent Curve25519 keypair on Backup YubiKey #2** (unplug Primary YubiKey #1 first — this adds a separate key stub in `~/.gnupg` without modifying YubiKey #1's stubs):
+   ```zsh
+   gpg --card-edit
+   # Inside gpg/card>:
+   #   admin
+   #   passwd        # change default User PIN (123456) and Admin PIN (12345678)
+   #   key-attr      # choose Curve 25519 (Ed25519 / Cv25519) for all 3 slots
+   #   generate      # answer 'n' to off-card backup if keeping strictly hardware-only
+   #   quit
+   ```
+   *(Tip: use a distinct User ID label such as `Your Name (YubiKey Backup)` so both tokens are easy to tell apart in `Bastion.app`.)*
+2. **Confirm both hardware keys are visible to `bastion-fs`:**
+   ```zsh
+   bastion-fs providers
+   ```
+   Note the 40-character fingerprint of Backup YubiKey #2 (`<BACKUP_YUBIKEY_FPR>`).
+3. **Attach Backup YubiKey #2 to your existing vault(s)** (zero plaintext on SSD — streams 64 KiB zeroized RAM chunks with fresh per-file DEKs):
+   - **In `Bastion.app`**: Open the vault folder, click **Manage Keys…** (or press `⇧⌘K`), choose Backup YubiKey #2 under **Backup / Recovery Key**, leave **Re-encrypt all existing `.bastion` files in RAM** checked, and click **Save & Re-key Vault** (requires one unlock with Primary YubiKey #1).
+   - **In Terminal**:
+     ```zsh
+     bastion-fs rekey /path/to/vault --recovery-key <BACKUP_YUBIKEY_FPR>
+     ```
+4. **Verify independent unlock with Backup YubiKey #2 alone:**
+   - Unplug Primary YubiKey #1 and plug in Backup YubiKey #2.
+   - `Bastion.app` will display **`Backup YubiKey Connected`** in blue and decrypt files directly via YubiKey #2 without asking for YubiKey #1.
+   - You can also verify via CLI: `bastion-fs status /path/to/vault --verify --deep`.
+5. **Store Backup YubiKey #2 in physical security** (e.g., a home safe separate from your daily keychain). If Primary YubiKey #1 is ever lost or stolen, plug in Backup YubiKey #2 and a replacement YubiKey #3, then run **Manage Keys…** or `bastion-fs rekey /path/to/vault --primary-key <NEW_YUBIKEY_FPR>` to rotate all vault files and immediately revoke lost YubiKey #1.
+
+### 2B. Cloned Encryption Subkey (With Offline Master Key Backup)
+
+If you generated your master key offline (Section 1), you can alternatively load the **exact same encryption subkey** onto a second YubiKey while still in your offline environment:
 
 1. Insert Primary YubiKey $\rightarrow$ `gpg --edit-key <MASTER_FPR>` $\rightarrow$ `key 1` $\rightarrow$ `keytocard` $\rightarrow$ save.
 2. Reload your offline backup copy of `bastion-master-secret.asc` into a temporary offline `GNUPGHOME`.
@@ -62,11 +96,12 @@ Every encrypted file's header will wrap its 32-byte DEK to **both** your primary
 
 ### Option A: Using Your Backup YubiKey
 1. Plug in your Backup YubiKey.
-2. Refresh GnuPG's card stub:
+2. **If using Dual On-Chip YubiKeys (Section 2A):** `bastion-fs` and `Bastion.app` automatically detect your Backup YubiKey (`Backup YubiKey Connected`) and decrypt directly via its recipient stanza. Once you have a replacement YubiKey #3, rotate out the lost primary key with:
    ```zsh
-   gpg --card-status
+   bastion-fs rekey ~/Documents/Vault --primary-key <NEW_YUBIKEY_FPR>
    ```
-3. If `.bastion.toml` pinned the old `card_serial`, update or remove the `card_serial` line in `.bastion.toml`.
+   (or click **Manage Keys…** / `⇧⌘K` in `Bastion.app`).
+3. **If using a Cloned Subkey (Section 2B):** refresh GnuPG's card stub (`gpg --card-status`) and remove any pinned `card_serial` in `.bastion.toml`.
 4. Verify recovery immediately:
    ```zsh
    bastion-fs status ~/Documents/Vault --verify --deep

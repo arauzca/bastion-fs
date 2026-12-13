@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::crypto::{
-    decrypt_chunks, derive_payload_key, encrypt_chunks, DataEncryptionKey, DEFAULT_CHUNK_SIZE,
-    HKDF_SALT_SIZE, NONCE_PREFIX_SIZE,
+    decrypt_chunks, derive_payload_key, encrypt_chunks, reencrypt_chunks, DataEncryptionKey,
+    DEFAULT_CHUNK_SIZE, HKDF_SALT_SIZE, NONCE_PREFIX_SIZE,
 };
 use crate::error::{BastionError, Result};
 use crate::provider::RecipientStanza;
@@ -219,6 +219,60 @@ pub fn decrypt_container_payload<R: Read, W: Write>(
     Ok(total)
 }
 
+/// Stream-re-encrypt a `BASTION\x01` container after `old_header` has already been read and
+/// `old_dek` unwrapped, writing `new_header` and freshly authenticated chunks to `ciphertext_writer`
+/// with zero plaintext written to disk.
+#[allow(clippy::too_many_arguments)]
+pub fn reencrypt_container_streaming<R: Read, W: Write>(
+    old_ciphertext_reader: &mut R,
+    new_ciphertext_writer: &mut W,
+    old_header: &HeaderV1,
+    old_header_hash: &[u8; 32],
+    old_dek: &DataEncryptionKey,
+    new_header: &HeaderV1,
+    new_dek: &DataEncryptionKey,
+) -> Result<u64> {
+    if old_header.chunk_size != new_header.chunk_size {
+        return Err(BastionError::InvalidFormat(format!(
+            "re-encryption requires matching chunk_size (old={} vs new={})",
+            old_header.chunk_size, new_header.chunk_size
+        )));
+    }
+    let (old_salt, old_nonce_prefix) = old_header.decode_crypto_params()?;
+    let (new_salt, new_nonce_prefix) = new_header.decode_crypto_params()?;
+
+    let raw_new_header = serde_json::to_vec(new_header)
+        .map_err(|e| BastionError::InvalidFormat(format!("header serialization failed: {e}")))?;
+    if raw_new_header.len() > MAX_HEADER_LEN {
+        return Err(BastionError::InvalidFormat(format!(
+            "serialized header exceeds maximum length ({} > {MAX_HEADER_LEN})",
+            raw_new_header.len()
+        )));
+    }
+    let new_header_hash: [u8; 32] = Sha256::digest(&raw_new_header).into();
+
+    let old_payload_key = derive_payload_key(old_dek, &old_salt)?;
+    let new_payload_key = derive_payload_key(new_dek, &new_salt)?;
+
+    new_ciphertext_writer.write_all(MAGIC)?;
+    new_ciphertext_writer.write_all(&(raw_new_header.len() as u32).to_be_bytes())?;
+    new_ciphertext_writer.write_all(&raw_new_header)?;
+
+    let total = reencrypt_chunks(
+        old_ciphertext_reader,
+        new_ciphertext_writer,
+        &old_payload_key,
+        &old_nonce_prefix,
+        old_header_hash,
+        &new_payload_key,
+        &new_nonce_prefix,
+        &new_header_hash,
+        old_header.chunk_size as usize,
+    )?;
+    new_ciphertext_writer.flush()?;
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -273,6 +327,40 @@ mod tests {
             .unwrap();
             assert_eq!(decrypted, size as u64);
             assert_eq!(recovered, plaintext);
+
+            // Verify zero-plaintext streaming re-encryption with a fresh DEK and header.
+            let new_dek = DataEncryptionKey::generate();
+            let mut new_header = sample_header(vault_id);
+            new_header.chunk_size = parsed_header.chunk_size;
+
+            let mut ct_cursor2 = Cursor::new(&ciphertext);
+            let (parsed_header2, header_hash2) = read_header(&mut ct_cursor2).unwrap();
+            let mut reencrypted = Vec::new();
+            let reencrypted_bytes = reencrypt_container_streaming(
+                &mut ct_cursor2,
+                &mut reencrypted,
+                &parsed_header2,
+                &header_hash2,
+                &dek,
+                &new_header,
+                &new_dek,
+            )
+            .unwrap();
+            assert_eq!(reencrypted_bytes, size as u64);
+
+            let mut re_cursor = Cursor::new(&reencrypted);
+            let (re_header, re_hash) = read_header(&mut re_cursor).unwrap();
+            let mut recovered_after_rekey = Vec::new();
+            let decrypted_after_rekey = decrypt_container_payload(
+                &mut re_cursor,
+                &mut recovered_after_rekey,
+                &re_header,
+                &re_hash,
+                &new_dek,
+            )
+            .unwrap();
+            assert_eq!(decrypted_after_rekey, size as u64);
+            assert_eq!(recovered_after_rekey, plaintext);
         }
     }
 

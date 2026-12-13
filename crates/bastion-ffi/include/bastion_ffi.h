@@ -12,6 +12,7 @@ void bastion_ffi_free_string(char *ptr);
 char *bastion_ffi_list_providers(void);
 char *bastion_ffi_inspect_directory(const char *path, bool recursive, bool verify_headers);
 char *bastion_ffi_init_vault(const char *request_json);
+char *bastion_ffi_rekey_vault(const char *request_json);
 char *bastion_ffi_encrypt_path(const char *path, bool recursive, bool keep_plaintext);
 char *bastion_ffi_open_session_start(const char *encrypted_path, const char *app_name, bool read_only);
 char *bastion_ffi_poll_session(const char *session_id);

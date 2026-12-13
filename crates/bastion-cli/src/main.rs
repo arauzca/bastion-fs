@@ -24,7 +24,7 @@ use bastion_core::provider::{
 };
 use bastion_core::recovery::{format_disaster_recovery_banner, RECOVERY_CONFIRMATION_PHRASE};
 use bastion_core::vault::{
-    FileSecurityState, InitVaultRequest, OpenOptionsConfig, VaultEngine,
+    FileSecurityState, InitVaultRequest, OpenOptionsConfig, RekeyVaultRequest, VaultEngine,
 };
 
 #[derive(Parser)]
@@ -208,6 +208,37 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Update a vault's Primary and/or Backup recovery keys and stream-re-encrypt existing files.
+    Rekey {
+        /// Vault directory or any path inside the vault (defaults to current working directory).
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Replace the primary key fingerprint / key ID (e.g., when rotating out a lost YubiKey).
+        #[arg(long)]
+        primary_key: Option<String>,
+
+        /// Optional YubiKey card serial to pin for the primary key.
+        #[arg(long)]
+        card_serial: Option<String>,
+
+        /// Attach or replace a backup recovery key fingerprint (e.g., Backup YubiKey #2).
+        #[arg(long, conflicts_with = "clear_recovery_key")]
+        recovery_key: Option<String>,
+
+        /// Remove the configured backup recovery key from the vault.
+        #[arg(long, conflicts_with = "recovery_key")]
+        clear_recovery_key: bool,
+
+        /// Update .bastion.toml only without re-encrypting existing .bastion files.
+        #[arg(long)]
+        config_only: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 struct CliInteractionObserver {
@@ -331,6 +362,24 @@ fn main() -> Result<()> {
         } => cmd_open(&engine, &path, app, editor, read_only, json),
         Commands::Cleanup { force, json } => cmd_cleanup(force, json),
         Commands::Doctor { json } => cmd_doctor(json),
+        Commands::Rekey {
+            path,
+            primary_key,
+            card_serial,
+            recovery_key,
+            clear_recovery_key,
+            config_only,
+            json,
+        } => cmd_rekey(
+            &engine,
+            path,
+            primary_key,
+            card_serial,
+            recovery_key,
+            clear_recovery_key,
+            !config_only,
+            json,
+        ),
     }
 }
 
@@ -481,6 +530,9 @@ fn cmd_status(
                 report.provider_type.as_deref().unwrap_or("-"),
                 report.key_id.as_deref().unwrap_or("-")
             );
+            if let Some(ref backup_id) = report.backup_key_id {
+                println!("Backup Key : {backup_id}");
+            }
             if let Some(ref st) = report.provider_status {
                 println!("Token State: {}", format_provider_status(st));
             }
@@ -579,6 +631,73 @@ fn cmd_encrypt(
     }
     if !report.skipped.is_empty() {
         println!("Skipped {} excluded or already-encrypted file(s).", report.skipped.len());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_rekey(
+    engine: &VaultEngine,
+    path: PathBuf,
+    primary_key: Option<String>,
+    card_serial: Option<String>,
+    recovery_key: Option<String>,
+    clear_recovery_key: bool,
+    reencrypt_existing_files: bool,
+    json: bool,
+) -> Result<()> {
+    if primary_key.is_none()
+        && card_serial.is_none()
+        && recovery_key.is_none()
+        && !clear_recovery_key
+    {
+        bail!(
+            "specify at least one of --primary-key, --recovery-key, --clear-recovery-key, or --card-serial"
+        );
+    }
+
+    let canonical = fs::canonicalize(&path)?;
+    let discovered = bastion_core::config::discover_vault(&canonical)?
+        .with_context(|| format!("no .bastion.toml vault found at or above {}", canonical.display()))?;
+    let provider_type = discovered.config.provider.provider_type.clone();
+
+    let backup_recipient = if clear_recovery_key {
+        Some(None)
+    } else if let Some(rk) = recovery_key {
+        Some(Some(BackupRecipientConfig {
+            provider_type,
+            key_id: rk,
+            public_key_armored: None,
+        }))
+    } else {
+        None
+    };
+
+    let observer = CliInteractionObserver { quiet: json };
+    let report = engine.rekey_vault(
+        RekeyVaultRequest {
+            vault_path: canonical,
+            new_primary_key_id: primary_key,
+            new_primary_card_serial: card_serial.map(Some),
+            backup_recipient,
+            reencrypt_existing_files,
+        },
+        &observer,
+    )?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("Re-keyed vault at {}", report.vault_root.display());
+        println!("  Primary Key    : {}", report.primary_key_id);
+        println!(
+            "  Backup Key     : {}",
+            report.backup_key_id.as_deref().unwrap_or("None")
+        );
+        println!(
+            "  Files Re-keyed : {} ({} bytes streamed in RAM, {} skipped)",
+            report.files_rekeyed, report.bytes_rekeyed, report.files_skipped
+        );
     }
     Ok(())
 }

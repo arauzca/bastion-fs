@@ -11,9 +11,12 @@ final class BastionViewModel {
     var activeSessions: [SessionSnapshotDTO] = []
     var selectedEntry: ScannedEntryDTO?
     var errorMessage: String?
+    var statusNotice: String?
     var isLoadingDirectory: Bool = false
     var showInitVaultSheet: Bool = false
+    var showManageKeysSheet: Bool = false
     var showGoToFolderSheet: Bool = false
+    var isRekeyingVault: Bool = false
     var recoveryGuide: RecoveryGuideDTO?
     var hardwarePromptSession: SessionSnapshotDTO?
     var guiGnupgStatus: GuiGnupgStatusDTO?
@@ -258,15 +261,15 @@ final class BastionViewModel {
     }
 
     func refreshTokenPresenceOnly() {
-        // Never interrupt an active PIN / touch decryption handshake with SCD DISCONNECT.
-        guard hardwarePromptSession == nil else { return }
+        // Never interrupt an active PIN / touch decryption or vault re-key handshake with SCD DISCONNECT.
+        guard hardwarePromptSession == nil && !isRekeyingVault else { return }
         let dirPath = currentDirectory.path
         Task.detached {
             guard let snap = try? BastionBridge.checkTokenPresence(currentDir: dirPath) else {
                 return
             }
             await MainActor.run {
-                guard self.hardwarePromptSession == nil else { return }
+                guard self.hardwarePromptSession == nil && !self.isRekeyingVault else { return }
                 let wasConnected = self.connectedCardAid != nil
                 let nowConnected = snap.connected_card_aid != nil
                 self.connectedCardAid = snap.connected_card_aid
@@ -362,7 +365,7 @@ final class BastionViewModel {
     }
 
     func lockTokenNow() {
-        guard hardwarePromptSession == nil else { return }
+        guard hardwarePromptSession == nil && !isRekeyingVault else { return }
         autoLockCountdownTask?.cancel()
         autoLockCountdownTask = nil
         isTokenUnlocked = false
@@ -479,6 +482,58 @@ final class BastionViewModel {
             } catch {
                 await MainActor.run {
                     self.errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func rekeyCurrentVault(
+        newPrimaryKeyId: String?,
+        updateBackup: Bool,
+        backupKeyId: String?,
+        reencryptExistingFiles: Bool
+    ) {
+        let vaultPath = scanReport?.vault_root ?? currentDirectory.path
+        let trimmedPrimary = newPrimaryKeyId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBackup = backupKeyId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let req = RekeyVaultRequestDTO(
+            vault_path: vaultPath,
+            new_primary_key_id: (trimmedPrimary?.isEmpty == false) ? trimmedPrimary : nil,
+            new_primary_card_serial: nil,
+            clear_primary_card_serial: false,
+            update_backup_recipient: updateBackup,
+            backup_key_id: (trimmedBackup?.isEmpty == false) ? trimmedBackup : nil,
+            reencrypt_existing_files: reencryptExistingFiles
+        )
+        isRekeyingVault = true
+        errorMessage = nil
+        statusNotice = nil
+        Task.detached {
+            do {
+                let report = try BastionBridge.rekeyVault(req)
+                await MainActor.run {
+                    self.isRekeyingVault = false
+                    self.showManageKeysSheet = false
+                    if report.files_rekeyed > 0 {
+                        let usesHardware = self.connectedCardAid != nil
+                            || (self.scanReport?.provider_type ?? "yubikey-openpgp") == "yubikey-openpgp"
+                        if usesHardware {
+                            self.isTokenUnlocked = true
+                            self.syncAutoLockTimerState()
+                        }
+                    }
+                    let backupLabel = report.backup_key_id.map { String($0.suffix(16)) } ?? "None"
+                    if reencryptExistingFiles {
+                        self.statusNotice = "Vault keys updated — \(report.files_rekeyed) file(s) re-encrypted in RAM (Backup Key: \(backupLabel))."
+                    } else {
+                        self.statusNotice = "Vault configuration updated (Backup Key: \(backupLabel)). Existing files were not re-encrypted."
+                    }
+                    self.refresh()
+                }
+            } catch {
+                await MainActor.run {
+                    self.isRekeyingVault = false
+                    self.errorMessage = self.formatError(error.localizedDescription)
                 }
             }
         }
